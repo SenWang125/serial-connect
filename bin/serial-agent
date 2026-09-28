@@ -3405,7 +3405,7 @@ def cmd_tail(args):
         print('no buffer (daemon not started?)', file=sys.stderr); sys.exit(1)
     lines = bf.read_text().splitlines()
     for l in lines[-max(0, getattr(args, 'lines', 20)):] if getattr(args, 'lines', 20) else []:
-        print(RE_TIMESTAMP.sub('', l) if args.no_timestamps else l)
+        print(RE_TIMESTAMP.sub('', l) if args.no_timestamps else l, flush=True)
     offset = bf.stat().st_size
     deadline = time.time() + args.timeout if args.timeout > 0 else None
     try:
@@ -3420,7 +3420,9 @@ def cmd_tail(args):
                 with open(bf, 'rb') as f:
                     f.seek(offset); new = f.read().decode('utf-8', errors='replace')
                 for l in new.splitlines():
-                    print(RE_TIMESTAMP.sub('', l) if args.no_timestamps else l)
+                    # redirected stdout block-buffers, and a SIGTERM then loses
+                    # the whole capture: --timeout 0 wrote empty logs for weeks
+                    print(RE_TIMESTAMP.sub('', l) if args.no_timestamps else l, flush=True)
                 sys.stdout.flush()
                 offset = sz
     except KeyboardInterrupt:
