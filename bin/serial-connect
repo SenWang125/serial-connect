@@ -57,7 +57,7 @@ EOF
         echo ""
         # Running daemons
         printf "${BOLD}Running serial-agent daemons:${NC}\n"
-        _base="${HOME}/var/serial-agent"
+        _base="$SA_BASE"
         _found_daemon=0
         if [[ -d "$_base" ]]; then
             for _ddir in "$_base"/*/; do
@@ -115,7 +115,7 @@ _lock_acquire() {
     local dev="$1"
     mkdir -p "$LOCK_DIR" && chmod 1777 "$LOCK_DIR" 2>/dev/null || true
     printf '%s\n%s\n' "$$" "$USER" > "$LOCK_DIR/$(basename "$dev")" 2>/dev/null || true
-    local _sa_dir="$HOME/var/serial-agent/$(basename "$dev")"
+    local _sa_dir="$SA_BASE/$(basename "$dev")"
     if [[ -d "$_sa_dir" ]]; then
         printf '%s\n%s\n' "$$" "$(date +%s)" > "$_sa_dir/human_session" 2>/dev/null || true
     fi
@@ -126,7 +126,7 @@ _lock_release() {
     local lockfile="$LOCK_DIR/$(basename "$dev")"
     local lock_pid; lock_pid=$(awk 'NR==1' "$lockfile" 2>/dev/null) || true
     [[ "$lock_pid" == "$$" ]] && rm -f "$lockfile" || true
-    local _sa_dir="$HOME/var/serial-agent/$(basename "$dev")"
+    local _sa_dir="$SA_BASE/$(basename "$dev")"
     local _hs="$_sa_dir/human_session"
     if [[ -f "$_hs" ]]; then
         local _mp; _mp=$(awk 'NR==1' "$_hs" 2>/dev/null)
@@ -139,8 +139,7 @@ launch() {
     local dev="$1" baud="$2"
     local agent_tcp=""
     local _devname; _devname=$(basename "$dev")
-    local agent_status="${HOME}/var/serial-agent/$_devname/status.json"
-    [[ ! -f "$agent_status" ]] && agent_status="/tmp/serial-agent/$_devname/status.json"
+    local agent_status="$SA_BASE/$_devname/status.json"
     local _agent_live _agent_pid
     _agent_is_alive "$_devname" _agent_live _agent_pid
     if (( _agent_live )); then
@@ -212,7 +211,7 @@ launch() {
         # The accept loop runs from daemon start in its own thread and accepts
         # whether or not the serial fd is open, so the probe above reads the same
         # in both worlds. port_held is the value that distinguishes them.
-        local _sj="$HOME/var/serial-agent/${_devname}/status.json"
+        local _sj="$SA_BASE/${_devname}/status.json"
         if [[ -f "$_sj" ]] && grep -q '"port_held": *false' "$_sj" 2>/dev/null; then
             echo -e "  ${RED}✗${NC}  the daemon is running but is NOT holding $dev." >&2
             echo -e "  The console would be silent and swallow every keystroke." >&2
@@ -255,7 +254,7 @@ launch() {
     # Heartbeat: refresh human_session every 60s — it expires at 300s, after which
     # the daemon stops suppressing automation probes and may auto-stop mid-session.
     local _heartbeat_pid=""
-    local _sa_hb_dir="$HOME/var/serial-agent/$(basename "$dev")"
+    local _sa_hb_dir="$SA_BASE/$(basename "$dev")"
     ( while kill -0 $$ 2>/dev/null; do
           sleep 60
           [[ -d "$_sa_hb_dir" ]] && printf '%s\n%s\n' "$$" "$(date +%s)" \
@@ -646,12 +645,11 @@ while true; do
         # Daemon is a persistent observer — do NOT stop it.  Just clean up
         # the stale lock and human_session so the daemon is no longer blocked.
         rm -f "$LOCK_DIR/$(basename "${ROW_DEV[$choice]}")" 2>/dev/null || true
-        rm -f "$HOME/var/serial-agent/$(basename "${ROW_DEV[$choice]}")/human_session" 2>/dev/null || true
+        rm -f "$SA_BASE/$(basename "${ROW_DEV[$choice]}")/human_session" 2>/dev/null || true
 
         # Kill non-daemon processes holding the device (fallback: direct-tio
         # path when socat is unavailable).  Skip if daemon owns the port.
-        _sa_pf="${HOME}/var/serial-agent/$(basename "${ROW_DEV[$choice]}")/daemon.pid"
-        [[ ! -f "$_sa_pf" ]] && _sa_pf="/tmp/serial-agent/$(basename "${ROW_DEV[$choice]}")/daemon.pid"
+        _sa_pf="$SA_BASE/$(basename "${ROW_DEV[$choice]}")/daemon.pid"
         _daemon_alive=0
         [[ -f "$_sa_pf" ]] && kill -0 "$(cat "$_sa_pf" 2>/dev/null)" 2>/dev/null && _daemon_alive=1
         if (( !_daemon_alive )); then

@@ -43,6 +43,9 @@ else
     BOARD_CFG="$_SYSTEM_CFG"
 fi
 
+# serial-agent state directory, overridable the same way serial-agent reads it.
+SA_BASE="${SERIAL_AGENT_DIR:-${SERIAL_AGENT_BASE:-$HOME/var/serial-agent}}"
+
 # Per-user probe cache to avoid cross-user permission conflicts.
 SIG_FILE="/tmp/serial-connect-${USER}.sig"
 CACHE_FILE="/tmp/serial-connect-${USER}.cache"
@@ -77,8 +80,7 @@ _state_is_live() { [[ "$DAEMON_LIVE_STATES" == *" $1 "* ]]; }
 # collapses into LIVE here: display only distinguishes LIVE/OPEN/FAIL/dead —
 # the daemon's own QUIET/quiet_from stays internal to serial-agent.
 _daemon_board_state() {
-    local _sf="/tmp/serial-agent/$1/status.json" _st='' _qf=''
-    [[ -f "$_sf" ]] || _sf="$HOME/var/serial-agent/$1/status.json"
+    local _sf="$SA_BASE/$1/status.json" _st='' _qf=''
     if [[ -f "$_sf" ]]; then
         _st=$(awk -F'"' '/"state"/{print $4;exit}' "$_sf" 2>/dev/null)
         _qf=$(awk -F'"' '/"quiet_from"/{print $4;exit}' "$_sf" 2>/dev/null)
@@ -264,7 +266,7 @@ _extract_hostname() {
 # Usage: _agent_hostname DEVNAME OUTVAR
 _agent_hostname() {
     printf -v "$2" '%s' ''
-    local _sjson="/tmp/serial-agent/$1/status.json"
+    local _sjson="$SA_BASE/$1/status.json"
     [[ -f "$_sjson" ]] || return
     local _pt
     _pt=$(awk -F'"' '/"prompt_text"/{print $4;exit}' "$_sjson" 2>/dev/null)
@@ -281,9 +283,7 @@ _agent_hostname() {
 _agent_is_alive() {
     printf -v "$2" '%s' '0'
     [[ -n "${3:-}" ]] && printf -v "$3" '%s' ''
-    local _pf="/tmp/serial-agent/$1/daemon.pid"
-    # Fall back to real path if /tmp symlink is missing or stale.
-    [[ -f "$_pf" ]] || _pf="$HOME/var/serial-agent/$1/daemon.pid"
+    local _pf="$SA_BASE/$1/daemon.pid"
     [[ -f "$_pf" ]] || return
     local _pid; _pid=$(cat "$_pf" 2>/dev/null) || return
     [[ -n "$_pid" && -d "/proc/$_pid" ]] || return
@@ -320,7 +320,6 @@ probe_tty() {
 
     local _devname="${dev##*/}"
     local _lockfile="/tmp/serial-connect-locks/$_devname"
-    local _agent_pidfile="/tmp/serial-agent/$_devname/daemon.pid"
     local _lock_alive=0 _agent_alive=0
     if [[ -f "$_lockfile" ]]; then
         local _lock_pid; { read -r _lock_pid; } < "$_lockfile" 2>/dev/null
@@ -444,7 +443,7 @@ probe_tty() {
 # Never touches anything outside ~/var/serial-agent, and re-checks liveness
 # immediately before removal to close the race with a daemon mid-startup.
 cleanup_stale_daemon_dirs() {
-    local _base="$HOME/var/serial-agent"
+    local _base="$SA_BASE"
     [[ -d "$_base" ]] || return 0
     local _dir _dn _pf _pid _lf _lpid _newest _cleaned=0
     for _dir in "$_base"/*/; do
