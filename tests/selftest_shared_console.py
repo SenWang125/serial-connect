@@ -12,7 +12,8 @@ probe cache or running daemon on this host can be reached from it.
 Asserts, each on bytes that move:
   1. keys typed into serial-connect reach the board
   2. the board's reply shows up in serial-connect
-  3. serial-agent send gets its reply while serial-connect is attached
+  3. serial-agent send (plain and --json) gets its reply while serial-connect
+     is attached
   4. serial-agent watch --send gets its reply while serial-connect is attached
   5. agent traffic is visible live in serial-connect
   6. serial-connect exits on Ctrl-T q without going on to the port menu
@@ -199,6 +200,12 @@ def main():
               'baseline: serial-agent send works with no human attached',
               f'rc={r.returncode} out={r.stdout[-120:]!r} err={r.stderr[-160:]!r}')
 
+        r = subprocess.run([AGENT, 'send', str(dev_a), 'echo PLAIN0', '--timeout', '5'],
+                           env=env, capture_output=True, text=True, timeout=15)
+        check(r.returncode == 0 and re.search(r'(?m)^PLAIN0$', r.stdout),
+              'baseline: plain serial-agent send prints the reply',
+              f'rc={r.returncode} out={r.stdout[-120:]!r}')
+
         term = Term([CONNECT, str(dev_a)], env)
         if term.expect(r'Baud \['):
             term.type('\r')
@@ -225,6 +232,12 @@ def main():
               f'rc={r.returncode} out={r.stdout[-120:]!r} err={r.stderr[-120:]!r}')
         check(term.expect(r'AGENT2', 3) and b'AGENT2' in term.buf[mark:],
               'agent traffic is visible live in serial-connect')
+
+        r = subprocess.run([AGENT, 'send', str(dev_a), 'echo PLAIN2', '--timeout', '5'],
+                           env=env, capture_output=True, text=True, timeout=15)
+        check(r.returncode == 0 and re.search(r'(?m)^PLAIN2$', r.stdout),
+              'plain serial-agent send prints the reply while serial-connect is attached',
+              f'rc={r.returncode} out={r.stdout[-120:]!r}')
 
         # 4: watch --send while attached
         r = subprocess.run([AGENT, 'watch', str(dev_a), '--send', 'echo AGENT3',

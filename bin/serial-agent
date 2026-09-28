@@ -1654,6 +1654,7 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
         # via the raw text and updates status.json, so we check here too.
         # Guard: last_prompt_ago must be < elapsed so we match the prompt
         # from THIS command, not a pre-existing SHELL from before the send.
+        prompt_seen = False
         if _prompt_wait:
             try:
                 s = json.loads(sf.read_text())
@@ -1661,41 +1662,56 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
                     seq = s.get('prompt_seq')
                     if seq is not None:
                         # Only a prompt that arrived AFTER we started counts.
-                        if _seq0 is not None and seq > _seq0:
-                            return True
+                        prompt_seen = _seq0 is not None and seq > _seq0
                     else:
                         lpa = s.get('last_prompt_ago')   # daemon predates the counter
                         elapsed = time.time() - t_start
-                        if lpa is not None and lpa < elapsed:
-                            return True
+                        prompt_seen = lpa is not None and lpa < elapsed
             except (OSError, ValueError, KeyError):
                 pass
 
-        if not bf.exists():
-            continue
-        sz = bf.stat().st_size
-        if sz < baseline:
-            baseline = 0     # stream.log rotated (8 MB) — re-anchor
-        if sz <= baseline:
-            continue
+        if prompt_seen:
+            # The daemon publishes the prompt before it appends the lines of
+            # the same chunk, so read until the stream stops growing.
+            _settle = time.time() + 0.5
+            while True:
+                baseline = _show_new(bf, baseline, show)[0]
+                time.sleep(0.02)
+                if time.time() > _settle or not bf.exists() or bf.stat().st_size <= baseline:
+                    return True
 
-        try:
-            with open(bf, 'rb') as f:
-                f.seek(baseline)
-                new = f.read().decode('utf-8', errors='replace')
-        except OSError:
-            continue
-        baseline = sz
-
-        if new and show:
-            for line in new.splitlines():
-                print(RE_TIMESTAMP.sub('', line))
-            sys.stdout.flush()
-
-        if pat.search(_strip_ansi(_echo_free(new, echo_of))):
+        baseline, new = _show_new(bf, baseline, show)
+        if new and pat.search(_strip_ansi(_echo_free(new, echo_of))):
             return True
 
     return False
+
+
+def _show_new(bf, baseline, show):
+    """Read stream bytes past `baseline`, printing them if `show`.
+
+    Returns (new_baseline, text).  A shrunk file means stream.log rotated,
+    so reading restarts at 0.
+    """
+    if not bf.exists():
+        return baseline, ''
+    sz = bf.stat().st_size
+    if sz < baseline:
+        baseline = 0
+    if sz <= baseline:
+        return baseline, ''
+    try:
+        with open(bf, 'rb') as f:
+            f.seek(baseline)
+            raw = f.read()
+    except OSError:
+        return baseline, ''
+    new = raw.decode('utf-8', errors='replace')
+    if new and show:
+        for line in new.splitlines():
+            print(RE_TIMESTAMP.sub('', line))
+        sys.stdout.flush()
+    return baseline + len(raw), new
 
 
 def _human_session_active(device: str) -> bool:
