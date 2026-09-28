@@ -302,6 +302,7 @@ if [[ -n "${1:-}" && "${1:-}" != "--label" ]]; then
     trap 'printf "\n"; exit 0' INT
     _prompt_baud baud
     launch "$dev" "$baud"
+    exit $?
 fi
 
 # ── Signature check and selective probing ─────────────────────────────────────
