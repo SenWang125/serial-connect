@@ -3110,6 +3110,22 @@ def _send_impl(args):
     return {'timed_out': not ok}
 
 
+# Quiet time that confirms a match at the end of a partial line was not cut
+# short by a read boundary.
+WATCH_SETTLE = 0.15
+
+
+def _match_needs_settle(text: str, m) -> bool:
+    """True if `m` ends at the end of `text` on an unfinished line that is not a prompt."""
+    if m.end() < len(text):
+        return False
+    last = text.rsplit('\n', 1)[-1].replace('\r', '').strip()
+    if not last:
+        return False
+    return not (RE_SHELL2.search(last) or RE_UBOOT.search(last)
+                or RE_LOGIN.search(last) or RE_PASSWORD.search(last))
+
+
 def cmd_watch(args):
     """Real-time push read: return the instant a pattern appears on the console.
 
@@ -3180,9 +3196,15 @@ def cmd_watch(args):
     deadline = t0 + args.timeout
     acc = ''
     matched = None
+    pending = None               # matched at the end of a line still arriving
     while time.time() < deadline and matched is None:
-        r, _, _ = _select.select([rfd], [], [], max(0.02, deadline - time.time()))
+        _wait = max(0.02, deadline - time.time())
+        if pending is not None:
+            _wait = min(_wait, WATCH_SETTLE)
+        r, _, _ = _select.select([rfd], [], [], _wait)
         if not r:
+            if pending is not None:
+                matched = pending
             continue
         try:
             chunk = os.read(rfd, 4096)
@@ -3191,14 +3213,26 @@ def cmd_watch(args):
         except OSError:
             break
         if not chunk:
+            if pending is not None:
+                matched = pending
+                continue
             time.sleep(0.02)     # writer end momentarily closed; keep waiting
             continue
         acc += _strip_ansi(chunk.decode('utf-8', errors='replace'))
+        pending = None
         # Without this, --send 'echo DONE' --until DONE matches the echoed
         # command the instant it appears, before the board has run anything.
+        _ef = _echo_free(acc, args.send)
         for k, pat in patterns.items():
-            if pat.search(_echo_free(acc, args.send)):
-                matched = k; break
+            m = pat.search(_ef)
+            if m:
+                if _match_needs_settle(_ef, m):
+                    pending = k
+                else:
+                    matched = k
+                break
+    if matched is None and pending is not None:
+        matched = pending
     os.close(rfd)
 
     # Backstop: reconcile against stream.log for anything dropped under pressure.
@@ -4807,6 +4841,29 @@ def cmd_test(args):
                   f'(>=2500 = fell to stream.log backstop)' if not recon_ok else '')
         else:
             fail('back-to-back watch matches via push (no backstop stall)', 'no output.fifo')
+
+        # ── Test 9b: a $-anchored pattern must not match a half-read line ──
+        # A read that ends at the '#' starting a comment line matched '#\s*$'
+        # and returned a truncated reply (2026-08-27, AM62D).
+        if fifo_is_fifo:
+            w3 = subprocess.Popen(
+                [sys.argv[0], 'watch', vdev, '--until', r'#\s*$', '--timeout', '5'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            watcher_attached(ofifo)
+            os.write(fd_b, b'\r\nsystemd then refuses\r\n#')
+            time.sleep(0.03)
+            os.write(fd_b, b' to start the unit at all\r\nroot@vbox:~# ')
+            try: p_out, p_err = w3.communicate(timeout=6)
+            except subprocess.TimeoutExpired: w3.kill(); p_out, p_err = w3.communicate()
+            try:
+                pj = json.loads(p_out.strip().splitlines()[-1])
+            except Exception:
+                pj = {}
+            check('to start the unit' in (pj.get('output') or ''),
+                  'watch waits out a half-read line before a $-anchored match',
+                  f'out={p_out!r} err={p_err!r}')
+        else:
+            fail('watch waits out a half-read line before a $-anchored match', 'no output.fifo')
 
         # ── Test 10: human_session blocks cmd_stop; --force overrides ──────
         hs = Path(env['SERIAL_AGENT_BASE']) / Path(vdev).name / 'human_session'
