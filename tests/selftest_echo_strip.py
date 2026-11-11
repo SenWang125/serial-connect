@@ -48,6 +48,26 @@ if callable(ef):
     only_echo = ef("root@x:~# echo DONE\n", "echo DONE")
     check('a lone echo line yields nothing to match', 'DONE' not in only_echo)
 
+    # a printk landing between the send and the echo must not shield the echo
+    kecho = ef("[  123.456] remoteproc0: kicked\nroot@x:~# echo DONE\n", "echo DONE")
+    check('a printk before the echo still lets the echo be dropped',
+          'DONE' not in kecho and 'remoteproc0: kicked' in kecho)
+
+co = getattr(sa, '_clean_output', None)
+check('_clean_output exists', callable(co))
+if callable(co):
+    out, rc = co(["[12:00:00.000] [  123.456] remoteproc0: kicked",
+                  "[12:00:00.001] root@am62dxx-evm:~# uname -r",
+                  "[12:00:00.002] 6.18.38",
+                  "[12:00:00.003] SERIAL_EXITCODE:0"], "uname -r")
+    check('_clean_output drops an echo that follows a printk',
+          'uname -r' not in out and '6.18.38' in out and rc == 0)
+    check('_clean_output keeps the printk that preceded the echo',
+          'remoteproc0: kicked' in out)
+    out, _ = co(["[12:00:00.000] [  1.0] a", "[12:00:00.001] [  1.1] b"], "uname -r")
+    check('_clean_output keeps kernel lines when there is no echo',
+          out == '[  1.0] a\n[  1.1] b')
+
 src = open(AGENT).read()
 b = src[src.index('def _wait_pattern('):]
 b = b[:b.index('\ndef ', 1)]

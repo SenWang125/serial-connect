@@ -436,6 +436,12 @@ def _clean_output(raw_lines: list, sent_cmd: str = '') -> tuple:
     # output, but the terminal echo of typed characters still wraps at the
     # board's tty cols setting.  Form 1b handles that wrapping.
     cmd_stripped = (sent_cmd or '').strip()
+    # Keep printk lines that landed before the echo out of the echo match.
+    _kpre = 0
+    if cmd_stripped:
+        while _kpre < len(lines) and RE_KERNEL_TS.match(lines[_kpre].strip()):
+            _kpre += 1
+    lines_pre, lines = lines[:_kpre], lines[_kpre:]
     if cmd_stripped and lines:
         first = lines[0].strip()
         if first.endswith(cmd_stripped) and len(first) > len(cmd_stripped):
@@ -485,6 +491,7 @@ def _clean_output(raw_lines: list, sent_cmd: str = '') -> tuple:
                     else:
                         break
             lines = lines[skip:]
+    lines = lines_pre + lines
 
     # Extract exit code if present
     exit_code = None
@@ -1587,9 +1594,14 @@ def _echo_free(text: str, cmd: str) -> str:
     if not norm:
         return text
     lines = text.split('\n')
-    acc, i = '', 0
+    acc, i, kept = '', 0, []
     while i < len(lines) and len(acc) < len(norm):
-        l = re.sub(r'\s+', '', RE_TIMESTAMP.sub('', _strip_ansi(lines[i])))
+        bare = RE_TIMESTAMP.sub('', _strip_ansi(lines[i]))
+        if not acc and RE_KERNEL_TS.match(bare.strip()):
+            kept.append(lines[i])         # a printk ahead of the echo stays
+            i += 1
+            continue
+        l = re.sub(r'\s+', '', bare)
         if '#' in l:                      # drop a leading shell prompt
             l = l.split('#', 1)[1]
         if not l:
@@ -1600,7 +1612,7 @@ def _echo_free(text: str, cmd: str) -> str:
             i += 1
             continue
         break
-    return '\n'.join(lines[i:])
+    return '\n'.join(kept + lines[i:])
 
 
 def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
