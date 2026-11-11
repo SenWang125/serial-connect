@@ -37,6 +37,17 @@ if callable(mk):
         except urllib.error.HTTPError as e:
             return e.code, b''
     check('the file is served', get('/fw%20image.bin') == (200, b'PAYLOAD'))
+    open(os.path.join(d, 'a+b,c=d@e.bin'), 'wb').write(b'P2')
+    srv2 = mk(os.path.join(d, 'a+b,c=d@e.bin'), 0)
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{srv2.server_address[1]}/a+b,c=d@e.bin',
+                                    timeout=3) as r:
+            _g = (r.status, r.read())
+    except urllib.error.HTTPError as e:
+        _g = (e.code, b'')
+    check('a name with + , = @ is served as wget requests it', _g == (200, b'P2'), repr(_g))
+    srv2.shutdown(); srv2.server_close()
     check('a sibling file is not served', get('/secret.txt')[0] == 404)
     check('the directory listing is not served', get('/')[0] == 404)
     check('a path outside the directory is not served', get('/../../etc/passwd')[0] == 404)

@@ -142,6 +142,16 @@ check('send --wait still matches the real output after a split echo',
       _straddle([(0.0, 'root@x:~# echo MAR\n'), (0.3, 'KER_END\n'), (0.3, 'MARKER_END\n')],
                 'KER_END', 2.0) is True)
 
+check('send --wait does not match a split echo behind a printk',
+      _straddle([(0.0, '[    1.000000] usb 1-1: new\nroot@x:~# echo MAR\n'),
+                 (0.3, 'KER_END\n')], 'KER_END', 1.2) is False)
+check('send --wait ^-anchored pattern still matches a later poll',
+      _straddle([(0.0, 'root@x:~# echo MARKER_END\n'), (0.3, 'noise\n'), (0.3, 'XDONE\n')],
+                '^XDONE', 2.0) is True)
+if callable(ef):
+    check('a later line with a sigil near its start is not taken for the echo',
+          ef('hdr\na#cat f\nx\n', 'cat f') == 'hdr\na#cat f\nx\n')
+
 src = open(AGENT).read()
 b = src[src.index('def _wait_pattern('):]
 b = b[:b.index('\ndef ', 1)]

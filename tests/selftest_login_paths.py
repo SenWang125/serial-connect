@@ -72,6 +72,17 @@ check('a reboot after the prompt is not a login prompt', s == [] and rc != 0, f'
 rc, s, o = login('[12:16:03.000] [    1.0] Booting Linux\n')
 check('no prompt at all is still refused', s == [] and rc != 0, f'rc={rc} sent={s}')
 
+rc, s, o = login('[12:16:01.100] BeagleBone login: \n'
+                 '[12:16:20.000] [    0.000000] Booting Linux on physical CPU 0x0\n'
+                 '[12:16:20.100] [    0.100000] Linux version 6.18\n')
+check('a reset that prints only kernel lines is not a login prompt', s == [] and rc != 0,
+      f'rc={rc} sent={s}')
+
+rc, s, o = login('[12:16:01.100] am62 login: \n'
+                 '[12:16:20.000] [   12.300000] foo [0.5] bar\n')
+check('a bracketed number inside a printk body is not a timestamp', s[:1] == ['debian'],
+      f'rc={rc} sent={s}')
+
 print('2. a shell command is not typed into getty while login is backing off')
 sf.write_text(json.dumps({'state': 'LOGIN', 'prompt_seq': 1}))
 sl.write_text('')
@@ -102,6 +113,43 @@ check('shell text at LOGIN is refused', rc not in (0, None) and b'echo WAKE' not
 rc, data, err = send('root')
 check('a bare word at LOGIN is still sent (it is the login flow)', b'root' in data,
       f'rc={rc} data={data!r}')
+os.environ['SERIAL_NO_LOGIN'] = '1'
+rc, data, err = send('echo WAKE')
+del os.environ['SERIAL_NO_LOGIN']
+check('SERIAL_NO_LOGIN still types shell text at LOGIN', b'echo WAKE' in data, f'rc={rc} {err!r}')
+# refused under --json: a JSON result, exit 1
+_jargs = argparse.Namespace(device=DEV, command='echo WAKE', wait=None, timeout=1, json=True,
+                            capture=False, exit_code=False, no_wrap=False, no_login=False,
+                            login=False, user=None, password=None, all=False)
+_out = io.StringIO()
+_rc = 0
+with contextlib.redirect_stdout(_out), contextlib.redirect_stderr(io.StringIO()):
+    try:
+        sa.cmd_send(_jargs)
+    except SystemExit as e:
+        _rc = e.code
+try:
+    _j = json.loads(_out.getvalue())
+except ValueError:
+    _j = {}
+check('a refusal under --json prints a JSON result and exits 1',
+      _j.get('refused') is True and _j.get('timed_out') is True and _rc == 1,
+      f'rc={_rc} out={_out.getvalue()!r}')
+# fan-out: the refused device stays in the results and fails the exit code
+_jargs.all = True
+_out = io.StringIO()
+_rc = 0
+with contextlib.redirect_stdout(_out), contextlib.redirect_stderr(io.StringIO()):
+    try:
+        sa.cmd_send(_jargs)
+    except SystemExit as e:
+        _rc = e.code
+check('send --all keeps a refused device in its results',
+      DEV in _out.getvalue() and _rc not in (0, None), f'rc={_rc} out={_out.getvalue()!r}')
+try:
+    os.read(rfd, 4096)
+except BlockingIOError:
+    pass
 rc, data, err = send('echo WAKE', no_login=True)
 check('--no-login still types shell text at LOGIN', b'echo WAKE' in data, f'rc={rc} {err!r}')
 os.close(rfd)

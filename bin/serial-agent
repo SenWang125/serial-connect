@@ -1155,7 +1155,29 @@ class Daemon:
                     pass
                 self._out_fd = None
 
+    _status_lock = Lock()
+    _status_owner = None
+    _status_dirty = False
+
     def _write_status(self):
+        # The control thread publishes status too; keep each snapshot whole and in order.
+        me = get_ident()
+        if self._status_owner == me:
+            # Re-entered from a signal handler mid-write: publish after the outer write.
+            self._status_dirty = True
+            return
+        with self._status_lock:
+            self._status_owner = me
+            try:
+                while True:
+                    self._status_dirty = False
+                    self._write_status_locked()
+                    if not self._status_dirty:
+                        break
+            finally:
+                self._status_owner = None
+
+    def _write_status_locked(self):
         t = now()
         s = {
             'quiet_from': self.quiet_from,
@@ -1197,8 +1219,7 @@ class Daemon:
         # byte, while ~30 call sites read it with a bare json.loads().  A
         # plain write_text() truncates first, so any concurrent reader can
         # observe a partial file and die on JSONDecodeError.
-        # One tmp file per thread: the control thread also publishes status.
-        _stmp = self.status_file.with_suffix(f".json.{get_ident()}.tmp")
+        _stmp = self.status_file.with_suffix('.json.tmp')
         try:
             _stmp.write_text(json.dumps(s, indent=2))
             _stmp.rename(self.status_file)
@@ -1740,7 +1761,8 @@ def _echo_span(lines: list, cmd: str, need_prompt: bool = False) -> int:
             if acc is None:
                 starts = [] if need_prompt else [0]
                 starts += [j + 1 for j, c in enumerate(seg) if c in '#$>'
-                                and (j < 2 or RE_SHELL2.search(seg[:j + 1])
+                                and ((j < 2 and not need_prompt)
+                                     or RE_SHELL2.search(seg[:j + 1])
                                      or RE_UBOOT.search(seg[:j + 1]))]
                 for k in starts:
                     if seg[k:] and norm.startswith(seg[k:]):
@@ -1760,7 +1782,13 @@ def _echo_span(lines: list, cmd: str, need_prompt: bool = False) -> int:
 
 
 def _echo_free(text: str, cmd: str) -> str:
-    """Drop the terminal's echo of `cmd` from the front of `text`.
+    return _echo_free_ex(text, cmd)[0]
+
+
+def _echo_free_ex(text: str, cmd: str) -> tuple:
+    """(text without the echo, whether the whole echo was found).
+
+    Drop the terminal's echo of `cmd` from the front of `text`.
 
     A marker inside the command matches its own echo before the board has
     answered, so `--wait DONE` on `echo DONE` returns immediately with an empty
@@ -1770,10 +1798,10 @@ def _echo_free(text: str, cmd: str) -> str:
     is why this accumulates rather than comparing line by line.
     """
     if not cmd:
-        return text
+        return text, False
     norm = re.sub(r'\s+', '', _strip_ansi(cmd))
     if not norm:
-        return text
+        return text, False
     lines = text.split('\n')
     _k = 0
     while _k < len(lines) and RE_KERNEL_TS.match(
@@ -1781,12 +1809,12 @@ def _echo_free(text: str, cmd: str) -> str:
         _k += 1
     _n = _echo_span(lines[_k:], cmd)
     if _n:
-        return '\n'.join(lines[:_k] + lines[_k + _n:])
+        return '\n'.join(lines[:_k] + lines[_k + _n:]), True
     # Console lines without a kernel timestamp can also land before the echo.
     for _j in range(_k + 1, min(len(lines), _k + ECHO_SEARCH_LINES)):
         _n = _echo_span(lines[_j:], cmd, need_prompt=True)
         if _n:
-            return '\n'.join(lines[:_j] + lines[_j + _n:])
+            return '\n'.join(lines[:_j] + lines[_j + _n:]), True
     acc, i, kept = '', 0, []
     while i < len(lines) and len(acc) < len(norm):
         bare = RE_TIMESTAMP.sub('', _strip_ansi(lines[i]))
@@ -1805,7 +1833,7 @@ def _echo_free(text: str, cmd: str) -> str:
             i += 1
             continue
         break
-    return '\n'.join(kept + lines[i:])
+    return '\n'.join(kept + lines[i:]), acc == norm
 
 
 def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
@@ -1846,7 +1874,7 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
     baseline = baseline_offset if baseline_offset is not None else (
         bf.stat().st_size if bf.exists() else 0)
     # Text since the send, kept while the echo may still straddle two polls.
-    head = ''
+    head = '' if echo_of else None
 
     while time.time() < deadline:
         if not _daemon_running(device):
@@ -1889,10 +1917,15 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
 
         baseline, new = _show_new(bf, baseline, show)
         if new:
-            if echo_of and len(head) < 65536:
+            if head is not None:
                 head += new
-                new = head
-            if pat.search(_strip_ansi(_echo_free(new, echo_of))):
+                _ef, _whole = _echo_free_ex(head, echo_of)
+                if (_whole and _ef.strip()) or \
+                        head.count('\n') >= ECHO_SEARCH_LINES + 8:
+                    head = None          # echo resolved; later polls stand alone
+                if pat.search(_strip_ansi(_ef)):
+                    return True
+            elif pat.search(_strip_ansi(_echo_free(new, echo_of))):
                 return True
 
     return False
@@ -3029,7 +3062,7 @@ def cmd_send(args):
     """
     _maybe_auto_login(args)
     # Auto-login failed or backed off: do not type the command into getty.
-    args.refuse_at_login = not getattr(args, 'no_login', False)
+    args.refuse_at_login = not _login_suppressed(args)
 
     # ── Fan-out: send to ALL running daemons ──────────────────────────────────
     if args.all:
@@ -3166,14 +3199,16 @@ def _send_impl(args):
             print(f"{args.device}: console is in U-Boot — input interrupts "
                   f"autoboot / runs as a U-Boot command, not a shell command. "
                   f"Send 'boot' to resume Linux.", file=sys.stderr)
-        elif getattr(args, 'refuse_at_login', False) and _shell_text_at_login(_stj, cmd):
+        elif getattr(args, 'refuse_at_login', False) and _shell_text_at_login(_stj, cmd) \
+                and not _human_session_active(args.device):
             _at = _cst if _cst != 'QUIET' else _stj.get('quiet_from')
             print(f"{args.device}: console is at a {_at} prompt and is not logged "
                   f"in — refusing to type a shell command into it. Log in first "
                   f"(serial-agent login {args.device} --user "
                   f"{_resolve_login_user(_stj)}), or pass --no-login to type it "
                   f"anyway.", file=sys.stderr)
-            sys.exit(1)
+            return {'output': '', 'state': _cst, 'elapsed_ms': 0,
+                    'exit_code': None, 'timed_out': True, 'refused': True}
         elif _cst in ('LOGIN', 'PASSWORD') and (' ' in cmd or ';' in cmd):
             _who = _resolve_login_user(_stj)
             print(f"{args.device}: console is at a {_cst} prompt — this command "
@@ -3279,14 +3314,19 @@ def _send_impl(args):
 # Quiet time that confirms a match at the end of a partial line was not cut
 # short by a read boundary.
 WATCH_SETTLE = 0.15
+# A line that keeps being rewritten without a pause is accepted after this.
+WATCH_SETTLE_MAX = 1.0
 
 
 def _match_needs_settle(text: str, m) -> bool:
     """True if `m` ends at the end of `text` on an unfinished line that is not a prompt."""
     if m.end() < len(text):
         return False
-    last = text.rsplit('\n', 1)[-1].replace('\r', '').strip()
+    raw = text.rsplit('\n', 1)[-1].replace('\r', '')
+    last = raw.strip()
     if not last:
+        return False
+    if re.search(r'[#$>]\s+$', raw):       # a prompt ends in its sigil and a space
         return False
     return not (RE_SHELL2.search(last) or RE_UBOOT.search(last)
                 or RE_LOGIN.search(last) or RE_PASSWORD.search(last))
@@ -3333,11 +3373,13 @@ def cmd_watch(args):
     # login prompt itself (--until 'login:' is a normal boot-capture pattern).
     if args.send:
         _maybe_auto_login(args)
-        if not getattr(args, 'no_login', False) and \
+        if not (_login_suppressed(args) or _human_session_active(dev)) and \
                 _shell_text_at_login(_read_status(dev) or {}, args.send):
             print(f'{dev}: console is at a login prompt and is not logged in — '
                   f'refusing to type a shell command into it. Log in first, or '
                   f'pass --no-login to type it anyway.', file=sys.stderr)
+            print(json.dumps({'matched': None, 'output': '', 'elapsed_ms': 0,
+                              'timed_out': True, 'refused': True}))
             sys.exit(2)
 
     # Open the read end FIRST (non-blocking) so the daemon can attach its write
@@ -3369,6 +3411,7 @@ def cmd_watch(args):
     acc = ''
     matched = None
     pending = None               # matched at the end of a line still arriving
+    pending_since = None
     while time.time() < deadline and matched is None:
         _wait = max(0.02, deadline - time.time())
         if pending is not None:
@@ -3392,17 +3435,23 @@ def cmd_watch(args):
             continue
         acc += _strip_ansi(chunk.decode('utf-8', errors='replace'))
         pending = None
+        _now = time.time()
         # Without this, --send 'echo DONE' --until DONE matches the echoed
         # command the instant it appears, before the board has run anything.
         _ef = _echo_free(acc, args.send)
         for k, pat in patterns.items():
             m = pat.search(_ef)
             if m:
-                if _match_needs_settle(_ef, m):
+                if _match_needs_settle(_ef, m) and \
+                        (pending_since is None or _now - pending_since < WATCH_SETTLE_MAX):
                     pending = k
+                    if pending_since is None:
+                        pending_since = _now
                 else:
                     matched = k
                 break
+        if pending is None:
+            pending_since = None
     if matched is None and pending is not None:
         matched = pending
     os.close(rfd)
@@ -4111,7 +4160,14 @@ def _login_behind_printk(device) -> bool:
              for l in tail.split('\n')]
     for i in range(len(lines) - 1, -1, -1):
         if RE_LOGIN_BEHIND.search(lines[i]) and not RE_KERNEL_TS.match(lines[i]):
-            return all(not l or RE_KERNEL_TS.match(l) for l in lines[i + 1:])
+            if not all(not l or RE_KERNEL_TS.match(l) for l in lines[i + 1:]):
+                return False
+            # A reset that prints only kernel lines restarts the clock near 0.
+            _m = RE_LOGIN_BEHIND.search(lines[i])
+            ts = [float(x.group(1)) for x in
+                  [re.match(r'\[\s*(\d+\.\d+)\]', (_m.group(2) or ''))] +
+                  [re.match(r'\[\s*(\d+\.\d+)\]', l) for l in lines[i + 1:]] if x]
+            return bool(ts) and ts[0] >= 1.0 and all(b >= a for a, b in zip(ts, ts[1:]))
     return False
 
 
@@ -4285,13 +4341,13 @@ def _single_file_server(host_path, port=0):
     """HTTP server on 0.0.0.0 that serves `host_path` at /<name> and nothing else."""
     import http.server, urllib.parse
     host_path = Path(host_path)
-    want = '/' + urllib.parse.quote(host_path.name)
+    want = '/' + host_path.name
 
     class OneFileHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=str(host_path.parent), **kw)
         def _allowed(self):
-            return self.path.split('?', 1)[0] == want
+            return urllib.parse.unquote(self.path.split('?', 1)[0]) == want
         def do_GET(self):
             if self._allowed():
                 return super().do_GET()
