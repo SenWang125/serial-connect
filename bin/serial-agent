@@ -52,6 +52,8 @@ STATE MACHINE
   PASSWORD   Waiting for password             Send password; wait for SHELL
   BOOTING    Kernel/init messages             Wait for SHELL (10-60s typical)
   DEAD       No output for >30s              ✗ Board off or hung
+  GONE       Adapter not attached             ✗ Port closed; reattaches when it returns
+  ID-CHANGED Device path is another adapter   ✗ Port closed; restart on the right path
   QUIET      Console silent >30s              Daemon healthy, port held; state
                                               before silence shown as QUIET<-X
   UNKNOWN    Daemon just started              Run alive or connect
@@ -604,6 +606,70 @@ def ts() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 # Daemon
 # ══════════════════════════════════════════════════════════════════════════════
+# sysfs and /dev roots the adapter identity is read from.
+SYSFS_ROOT = '/sys'
+DEV_ROOT   = '/dev'
+
+
+def _sysfs_attr(d: str, name: str) -> str:
+    try:
+        return Path(d, name).read_text().strip()
+    except OSError:
+        return ''
+
+
+def _sysfs_identity(name: str) -> str:
+    """Identity of the hardware behind tty `name`, or '' if sysfs has none.
+
+    USB: vendor, product and interface, plus the serial number when the adapter
+    has one, else the USB port path.
+    """
+    dev = os.path.join(SYSFS_ROOT, 'class', 'tty', name, 'device')
+    if not os.path.exists(dev):
+        return ''
+    cur = os.path.realpath(dev)
+    top = os.path.realpath(SYSFS_ROOT)
+    while len(cur) > len(top):
+        parent = os.path.dirname(cur)
+        leaf = os.path.basename(cur)
+        if ':' in leaf and os.path.exists(os.path.join(parent, 'idVendor')):
+            usb = (f"usb:{_sysfs_attr(parent, 'idVendor')}:"
+                   f"{_sysfs_attr(parent, 'idProduct')}")
+            iface = leaf.split(':', 1)[1]
+            serial = _sysfs_attr(parent, 'serial')
+            if serial:
+                return f'{usb}:serial={serial}:if={iface}'
+            return f'{usb}:path={os.path.basename(parent)}:if={iface}'
+        cur = parent
+    return 'sys:' + os.path.relpath(os.path.realpath(dev), top)
+
+
+def _tty_identity(node: str) -> str:
+    """Identity of the adapter behind device path `node` (links followed)."""
+    return _sysfs_identity(os.path.basename(os.path.realpath(node)))
+
+
+def _find_tty_by_identity(ident: str) -> str:
+    """Device node currently carrying adapter identity `ident`, or ''."""
+    try:
+        names = sorted(os.listdir(os.path.join(SYSFS_ROOT, 'class', 'tty')))
+    except OSError:
+        return ''
+    for n in names:
+        node = os.path.join(DEV_ROOT, n)
+        if os.path.exists(node) and _sysfs_identity(n) == ident:
+            return node
+    return ''
+
+
+class AdapterGone(OSError):
+    """The daemon's adapter is not attached; `state` is GONE or ID-CHANGED."""
+
+    def __init__(self, state: str, msg: str):
+        super().__init__(errno.ENODEV, msg)
+        self.state = state
+
+
 class Daemon:
     """Serial console daemon.
 
@@ -682,32 +748,51 @@ class Daemon:
         self.autologin_user  = ''
         self.t_autologin     = 0.0   # monotonic time an autologin was announced
         self.t_login_fail    = 0.0   # monotonic time login(1) last rejected credentials
-        # A USB adapter that re-enumerates can come back on a different ttyUSBn
-        # (an FT4232H that was ttyUSB0-3 reappears as ttyUSB4-7), leaving the
-        # daemon retrying a path that no longer exists while the board is fine.
-        # /dev/serial/by-id is keyed on the adapter serial + interface, so
-        # reopening through it follows the move and can never land on another board.
-        self._byid           = ''       # by-id link for this adapter, learned on first open
+        # A re-enumerated adapter can come back on another ttyUSBn, and its old
+        # ttyUSBn can be given to a different adapter. Bind to the adapter itself.
+        self._ident          = '' if tcp else _tty_identity(device)
         self._node           = device   # ttyUSBn currently open (may differ from self.device)
+        self._drop_foreign_history()
 
-    def _stable_device(self) -> str:
-        """Path to open: the adapter's by-id link once known, else the given path."""
-        if self._byid and os.path.exists(self._byid):
-            return self._byid
-        return self.device
-
-    def _learn_byid(self, node: str):
-        """Record the /dev/serial/by-id link pointing at the node we just opened."""
-        if self._byid or self._given_tcp:
-            return
+    def _drop_foreign_history(self):
+        """Discard preloaded history that a previous daemon read from another adapter."""
         try:
-            target = os.path.realpath(node)
-            for link in Path('/dev/serial/by-id').iterdir():
-                if os.path.realpath(str(link)) == target:
-                    self._byid = str(link)
-                    return
+            old = (self.ddir / 'adapter.id').read_text().strip()
         except OSError:
-            pass
+            old = ''
+        if old and self._ident and old != self._ident:
+            print(f'[serial-agent] {self.device}: history in {self.buf_file} came from '
+                  f'adapter {old}, now {self._ident}; not preloaded', flush=True)
+            self.buf_lines = []
+        self._record_identity()
+
+    def _record_identity(self):
+        """Store the adapter identity beside buf.log, which outlives this daemon."""
+        if self._ident:
+            try:
+                (self.ddir / 'adapter.id').write_text(self._ident + '\n')
+            except OSError:
+                pass
+
+    def _resolve_node(self) -> str:
+        """Path to open: the given path while it is this adapter, else where the adapter now is.
+
+        Raises AdapterGone when the adapter is not attached, or when the given
+        path now belongs to a different adapter.
+        """
+        if not self._ident:
+            return self.device
+        other = _tty_identity(self.device) if os.path.exists(self.device) else ''
+        if other == self._ident:
+            return self.device
+        found = _find_tty_by_identity(self._ident)
+        if found:
+            return found
+        if os.path.exists(self.device):
+            raise AdapterGone('ID-CHANGED',
+                              f'{self.device} is now adapter {other or "unknown"}, '
+                              f'not {self._ident}; refusing to open it')
+        raise AdapterGone('GONE', f'adapter {self._ident} of {self.device} is not attached')
 
     def _connect(self):
         """Open the serial device or TCP connection and configure terminal settings.
@@ -733,7 +818,7 @@ class Daemon:
             self._sock = s
             return s.fileno()
         else:
-            _dev = self._stable_device()
+            _dev = self._resolve_node()
             fd = os.open(_dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             bconst = _baud_const(self.baud)
             saved = termios.tcgetattr(fd)
@@ -778,7 +863,9 @@ class Daemon:
                 self._node = os.ttyname(fd)
             except OSError:
                 self._node = os.path.realpath(_dev)
-            self._learn_byid(self._node)
+            if not self._ident:
+                self._ident = _tty_identity(self._node)
+                self._record_identity()
             self._fd = fd
             return fd
 
@@ -1089,6 +1176,7 @@ class Daemon:
             'pid':             os.getpid(),
             'device':          self.device,
             'node':            self._node,
+            'identity':        self._ident,
             'baud':            self.baud,
             'via':             (f'tcp:{self._given_tcp[0]}:{self._given_tcp[1]}'
                                if self._given_tcp else 'direct'),
@@ -1338,6 +1426,8 @@ class Daemon:
                         self._append(
                             f'\r\n<<serial-agent GAP {_gap:.1f}s — port reopened; board '
                             f'output during this window may be lost>>\r\n'.encode())
+                if self.state in ('GONE', 'ID-CHANGED'):
+                    self.state = self._prev_state = 'DEAD'
                 t_connected = now()
                 _probe_sent = False
                 _t_last_idle_probe = t_connected
@@ -1494,7 +1584,7 @@ class Daemon:
                     # does not spam logs.  Real errors (refused TCP, EACCES) keep
                     # the escalating backoff from the first failure.
                     _absent = (not self._given_tcp
-                               and getattr(e, 'errno', None) == errno.ENOENT)
+                               and getattr(e, 'errno', None) in (errno.ENOENT, errno.ENODEV))
                     if _absent and _absent_since is None:
                         _absent_since = now()
                     if not _absent:
@@ -1508,14 +1598,16 @@ class Daemon:
                     if _msg != _last_err:
                         print(_msg, flush=True)
                         _last_err = _msg
-                    # Record the DEAD transition once, not on every poll iteration.
-                    if self.state != 'DEAD':
+                    # Record each down transition once, not on every poll iteration.
+                    _down = e.state if isinstance(e, AdapterGone) else 'DEAD'
+                    if self.state != _down:
                         _prev = self._prev_state
-                        self.state = 'DEAD'
-                        self._prev_state = 'DEAD'
-                        self._dead_since = now()
+                        self.state = _down
+                        self._prev_state = _down
+                        if not self._dead_since:
+                            self._dead_since = now()
                         self._write_status()
-                        _entry = f'[{ts()}] {_prev} → DEAD  (connect error)'
+                        _entry = f'[{ts()}] {_prev} → {_down}  (connect error)'
                         try:
                             _ex = (self.events_file.read_text().splitlines()
                                    if self.events_file.exists() else [])
@@ -1922,7 +2014,7 @@ def _is_agent_pid(pid: int) -> bool:
 def _is_real_serial(device: str) -> bool:
     """True for a physical UART. A pty's 'holder' may be the master side of a
     bridge (socat pty,link=), so fuser cannot prove a read conflict there."""
-    return bool(re.match(r'^/dev/tty(USB|ACM|S|AMA)\d+$', device))
+    return bool(re.match(r'^/dev/tty(USB|ACM|S|AMA)\d+$', os.path.realpath(device)))
 
 
 def _device_holders(device: str) -> list:
@@ -4404,7 +4496,7 @@ def cmd_run(args):
     s = json.loads(sf.read_text()) if sf.exists() else {}
     state = s.get('state', 'UNKNOWN')
     if _is_uboot(s) or state in ('LOGIN', 'PASSWORD', 'BOOTING', 'PANIC',
-                                   'FROZEN', 'DEAD'):
+                                   'FROZEN', 'DEAD', 'GONE', 'ID-CHANGED'):
         print(f'Board not at shell (state={state}). Run: serial-agent login {device}',
               file=sys.stderr); sys.exit(1)
     if state == 'RUNNING':
@@ -4641,7 +4733,7 @@ def cmd_list(args):
         if s in ('UBOOT', 'BOOTING'):   return f'{Y}{s:<9}{N}'
         if s in ('LOGIN', 'PASSWORD'):  return f'{C}{s:<9}{N}'
         if s == 'SPLIT!':               return f'{R}{B}{s:<9}{N}'
-        if s in ('DEAD', 'PANIC') or s.startswith('QUIET←PANIC'):
+        if s in ('DEAD', 'PANIC', 'GONE', 'ID-CHANGED') or s.startswith('QUIET←PANIC'):
             return f'{R}{s:<9}{N}'
         if s == 'FROZEN':               return f'{Y}{s:<9}{N}'
         return f'{D}{s:<9}{N}'
@@ -5228,43 +5320,39 @@ def cmd_test(args):
               f'_needs_login: {_st}{"←" + _qf if _qf else ""}'
               f'{" --login" if _ex else ""} → {_want}', f'got {_got}')
 
-    # ── Unit: adapter re-enumeration (by-id re-resolution) ───────────────────
-    # A USB adapter that drops off and returns can land on a different ttyUSBn.
-    # A daemon pinned to the old path then retries a node that no longer exists
-    # while the board is fine, and can attach to another board if that number
-    # gets reused.  Reopening through the serial-keyed by-id link follows the move.
-    print('  adapter re-enumeration / by-id re-resolution (unit)')
+    # ── Unit: adapter identity binding ───────────────────────────────────────
+    # A re-enumerated adapter can come back on another ttyUSBn, and its old
+    # ttyUSBn can go to another adapter. The daemon opens only its own adapter.
+    # Fake-sysfs functional cases: tests/selftest_tty_identity.py.
+    print('  adapter identity binding (unit)')
 
-    def _mkdaemon(dev):
+    def _mkdaemon(dev, ident=''):
         d = Daemon.__new__(Daemon)
-        d.device = dev; d._byid = ''; d._node = dev; d._given_tcp = None
+        d.device = dev; d._ident = ident; d._node = dev; d._given_tcp = None
         return d
 
-    _bi = _mkdaemon('/dev/ttyX')
-    check(_bi._stable_device() == '/dev/ttyX', 'by-id: unlearned daemon uses the pinned path')
-
-    _bi._byid = '/dev/serial/by-id/usb-NO_SUCH_ADAPTER-if01-port0'
-    check(_bi._stable_device() == '/dev/ttyX', 'by-id: dangling link ignored, falls back')
+    check(_mkdaemon('/dev/ttyX')._resolve_node() == '/dev/ttyX',
+          'identity: unidentified device (pty, missing sysfs) opens the given path')
+    try:
+        _mkdaemon('/dev/ttyNO_SUCH', 'usb:0:0:serial=NONE:if=1.0')._resolve_node()
+        _gone = ''
+    except AdapterGone as _e:
+        _gone = _e.state
+    check(_gone == 'GONE', 'identity: absent adapter raises GONE', _gone or '<opened>')
 
     _real = sorted(glob.glob('/dev/ttyUSB*') + glob.glob('/dev/ttyACM*'))
     if not _real:
-        print('    SKIP  no USB serial adapter attached — learning path not exercised')
+        print('    SKIP  no USB serial adapter attached — sysfs identity not exercised')
     else:
-        _learned, _crossed = [], False
-        for _n in _real:
-            _d = _mkdaemon(_n); _d._learn_byid(_n)
-            _ok = bool(_d._byid) and os.path.realpath(_d._byid) == os.path.realpath(_n)
-            check(_ok, f'by-id: {_n} resolves to its own link', _d._byid or '<none>')
-            if _ok:
-                check(_d._stable_device() == _d._byid,
-                      f'by-id: {_n} reopens through the link, not the number')
-                _learned.append(_d._byid)
-        check(len(set(_learned)) == len(_learned),
-              'by-id: every node learned a distinct link (never crosses adapters)')
-
-    _tcp = _mkdaemon('/dev/ttyX'); _tcp._given_tcp = ('127.0.0.1', 4000)
-    _tcp._learn_byid('/dev/ttyX')
-    check(_tcp._byid == '', 'by-id: tcp/ser2net mode learns nothing')
+        _ids = [_tty_identity(_n) for _n in _real]
+        check(all(_ids), 'identity: every attached USB serial node has one',
+              ', '.join(n for n, i in zip(_real, _ids) if not i))
+        check(len(set(_ids)) == len(_ids),
+              'identity: every node is distinct (never crosses adapters)')
+        for _n, _i in zip(_real, _ids):
+            if _i:
+                check(_find_tty_by_identity(_i) == _n,
+                      f'identity: {_n} is found again by its identity')
 
     # ── Functional: a console that logs itself in is never typed over ────────
     # agetty --autologin prints 'host login: NAME (automatic login)' and hands
