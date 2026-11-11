@@ -215,6 +215,8 @@ serial-agent watch /dev/ttyUSB1 --send reboot --until '~#'  # real-time push, fu
 serial-agent reboot /dev/ttyUSB1 --setup-terminal      # reboot and wait for shell
 serial-agent upload /dev/ttyUSB1 ./driver.ko /tmp/     # file transfer over serial
 serial-agent health /dev/ttyUSB1                        # memory, load, kernel info as JSON
+serial-agent ctrl /dev/ttyUSB1                          # type Ctrl-C (or: ctrl DEV d, z, ...)
+serial-agent break /dev/ttyUSB1 --sysrq t               # serial BREAK, then a magic SysRq key
 serial-agent list                                       # show running daemons
 ```
 

@@ -101,6 +101,47 @@ if callable(co):
     check('_clean_output keeps kernel lines when there is no echo',
           out == '[  1.0] a\n[  1.1] b')
 
+# a console line with no kernel timestamp (systemd status) ahead of the echo
+if callable(ef):
+    kecho = ef("[  OK  ] Started getty.\nroot@x:~# echo DONE\n", "echo DONE")
+    check('an untimestamped console line before the echo still lets it be dropped',
+          'DONE' not in kecho and 'Started getty' in kecho)
+if callable(co):
+    out, _ = co(["[  OK  ] Started getty.", "root@x:~# uname -r", "6.18.38"], "uname -r")
+    check('_clean_output drops an echo behind an untimestamped console line',
+          out == '[  OK  ] Started getty.\n6.18.38', repr(out))
+    out, _ = co(["hello", "uname -r", "6.18.38"], "uname -r")
+    check('_clean_output does not take a bare later line for the echo',
+          out == 'hello\nuname -r\n6.18.38', repr(out))
+
+# send --wait reads stream.log in polls; a wrapped echo can land in two polls
+import json as _json, tempfile as _tf, threading as _th, time as _time
+from pathlib import Path as _P
+_base = _P(_tf.mkdtemp(prefix='sa-straddle-'))
+sa.AGENT_BASE = _base
+sa._daemon_running = lambda d: True
+_dev = '/dev/ttySTRADDLE0'
+_dd = sa.devdir(_dev)
+(_dd / 'status.json').write_text(_json.dumps({'state': 'SHELL', 'prompt_seq': 1}))
+_sl = _dd / 'stream.log'
+def _straddle(lines_with_delay, pattern, timeout):
+    _sl.write_text('')
+    def feed():
+        for delay, line in lines_with_delay:
+            _time.sleep(delay)
+            with open(_sl, 'a') as fh:
+                fh.write(line)
+    t = _th.Thread(target=feed); t.start()
+    r = sa._wait_pattern(_dev, pattern, timeout, baseline_offset=0,
+                         echo_of='echo MARKER_END')
+    t.join()
+    return r
+check('send --wait does not match the second half of a wrapped echo',
+      _straddle([(0.0, 'root@x:~# echo MAR\n'), (0.3, 'KER_END\n')], 'KER_END', 1.2) is False)
+check('send --wait still matches the real output after a split echo',
+      _straddle([(0.0, 'root@x:~# echo MAR\n'), (0.3, 'KER_END\n'), (0.3, 'MARKER_END\n')],
+                'KER_END', 2.0) is True)
+
 src = open(AGENT).read()
 b = src[src.index('def _wait_pattern('):]
 b = b[:b.index('\ndef ', 1)]

@@ -267,7 +267,7 @@ DESIGN NOTES
 import argparse, errno, glob, json, os, re, select, signal, socket, sys, termios, time
 from datetime import datetime
 from pathlib import Path
-from threading import Thread, Event, Lock
+from threading import Thread, Event, Lock, get_ident
 
 # ── Storage ────────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -495,6 +495,14 @@ def _clean_output(raw_lines: list, sent_cmd: str = '') -> tuple:
                 _n = _echo_span(raw_lines[_kpre:], cmd_stripped)
                 if _n:
                     skip = _n
+                elif skip == 0:
+                    # Console lines without a kernel timestamp before the echo.
+                    for _j in range(1, min(len(lines), ECHO_SEARCH_LINES)):
+                        _n = _echo_span(raw_lines[_kpre + _j:], cmd_stripped,
+                                        need_prompt=True)
+                        if _n:
+                            lines = lines[:_j] + lines[_j + _n:]
+                            break
             lines = lines[skip:]
     lines = lines_pre + lines
 
@@ -635,6 +643,8 @@ class Daemon:
         # Push channel for 'watch': subscribers open output.fifo O_RDONLY and the
         # daemon mirrors every raw serial chunk into it — best-effort, non-blocking.
         self.output_fifo = self.ddir / 'output.fifo'
+        self.control_fifo = self.ddir / 'control.fifo'
+        self.breaks_sent = 0
 
         self.buf_lines: list = []
         # Preload the ring from a previous daemon's buf.log so a restart
@@ -1092,13 +1102,15 @@ class Daemon:
             # writes to input.fifo are silently discarded; send() uses this to
             # explain a timeout instead of just reporting "timed out".
             'port_held':       self._sock is not None or self._fd is not None,
+            'breaks_sent':     self.breaks_sent,
         }
         # Write atomically (tmp + rename, same dir so the rename is atomic).
         # status.json is rewritten on every state change and every received
         # byte, while ~30 call sites read it with a bare json.loads().  A
         # plain write_text() truncates first, so any concurrent reader can
         # observe a partial file and die on JSONDecodeError.
-        _stmp = self.status_file.with_suffix('.json.tmp')
+        # One tmp file per thread: the control thread also publishes status.
+        _stmp = self.status_file.with_suffix(f".json.{get_ident()}.tmp")
         try:
             _stmp.write_text(json.dumps(s, indent=2))
             _stmp.rename(self.status_file)
@@ -1130,6 +1142,29 @@ class Daemon:
                         self._send_raw(data)
             except OSError:
                 time.sleep(0.1)
+
+    def _control(self):
+        """Daemon thread: line commands from control.fifo ('break')."""
+        while not self._stop.is_set():
+            try:
+                with open(self.control_fifo, 'rb') as f:
+                    for line in f:
+                        if line.strip() == b'break':
+                            self._send_break()
+            except OSError:
+                time.sleep(0.1)
+
+    def _send_break(self):
+        """Send a BREAK on a directly opened port. A TCP backend has no break."""
+        fd = self._fd
+        if fd is None or self._sock is not None:
+            return
+        try:
+            termios.tcsendbreak(fd, 0)
+        except (OSError, termios.error):
+            return
+        self.breaks_sent += 1
+        self._write_status()
 
     def _start_relay_if_direct(self):
         """Bind a loopback TCP relay so tio/socat can share the port.
@@ -1253,10 +1288,13 @@ class Daemon:
             os.mkfifo(self.fifo_file)
         if not self.output_fifo.exists():
             os.mkfifo(self.output_fifo)
+        if not self.control_fifo.exists():
+            os.mkfifo(self.control_fifo)
         signal.signal(signal.SIGTERM, lambda *_: self._stop.set())
         signal.signal(signal.SIGINT,  lambda *_: self._stop.set())
         signal.signal(signal.SIGHUP,  self._on_sighup)
         Thread(target=self._writer, daemon=True).start()
+        Thread(target=self._control, daemon=True).start()
         self._start_relay_if_direct()
 
         backoff = 1.0
@@ -1583,12 +1621,17 @@ def _seeks_prompt(pat, pattern: str) -> bool:
     return bool(re.search(r'\w+@[\w.\-]+\S*[#$>]', pattern))
 
 
-def _echo_span(lines: list, cmd: str) -> int:
+# Lines after the send that may precede the echo (asynchronous console output).
+ECHO_SEARCH_LINES = 5
+
+
+def _echo_span(lines: list, cmd: str, need_prompt: bool = False) -> int:
     """Number of leading `lines` that spell out the complete echo of `cmd`, else 0.
 
     Accepts a leading shell or U-Boot prompt, a wrap that is a bare CR or LF,
     and the character the line editor repeats after a wrap ("firmwar\\rre").
     Returns 0 unless the whole command is assembled and its last line ends there.
+    need_prompt: the first line must carry a prompt in front of the command.
     """
     norm = re.sub(r'\s+', '', _strip_ansi(cmd or ''))
     if not norm:
@@ -1603,7 +1646,8 @@ def _echo_span(lines: list, cmd: str) -> int:
             if acc is not None and len(acc) == len(norm):
                 return 0            # more text on the line after the echo
             if acc is None:
-                starts = [0] + [j + 1 for j, c in enumerate(seg) if c in '#$>'
+                starts = [] if need_prompt else [0]
+                starts += [j + 1 for j, c in enumerate(seg) if c in '#$>'
                                 and (j < 2 or RE_SHELL2.search(seg[:j + 1])
                                      or RE_UBOOT.search(seg[:j + 1]))]
                 for k in starts:
@@ -1646,6 +1690,11 @@ def _echo_free(text: str, cmd: str) -> str:
     _n = _echo_span(lines[_k:], cmd)
     if _n:
         return '\n'.join(lines[:_k] + lines[_k + _n:])
+    # Console lines without a kernel timestamp can also land before the echo.
+    for _j in range(_k + 1, min(len(lines), _k + ECHO_SEARCH_LINES)):
+        _n = _echo_span(lines[_j:], cmd, need_prompt=True)
+        if _n:
+            return '\n'.join(lines[:_j] + lines[_j + _n:])
     acc, i, kept = '', 0, []
     while i < len(lines) and len(acc) < len(norm):
         bare = RE_TIMESTAMP.sub('', _strip_ansi(lines[i]))
@@ -1704,6 +1753,8 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
     t_start = time.time()
     baseline = baseline_offset if baseline_offset is not None else (
         bf.stat().st_size if bf.exists() else 0)
+    # Text since the send, kept while the echo may still straddle two polls.
+    head = ''
 
     while time.time() < deadline:
         if not _daemon_running(device):
@@ -1745,8 +1796,12 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
                     return True
 
         baseline, new = _show_new(bf, baseline, show)
-        if new and pat.search(_strip_ansi(_echo_free(new, echo_of))):
-            return True
+        if new:
+            if echo_of and len(head) < 65536:
+                head += new
+                new = head
+            if pat.search(_strip_ansi(_echo_free(new, echo_of))):
+                return True
 
     return False
 
@@ -1977,7 +2032,8 @@ def cmd_start(args):
     # which destroyed history at every restart and broke debugging sessions).
     # Runs only once we know no live daemon owns the device — wiping first would
     # strip a still-running orphan of its status.json and fifos.
-    for stale in ('status.json', 'daemon.pid', 'input.fifo', 'output.fifo', 'events.log'):
+    for stale in ('status.json', 'daemon.pid', 'input.fifo', 'output.fifo',
+                  'control.fifo', 'events.log'):
         (ddir / stale).unlink(missing_ok=True)
 
     pid = os.fork()
@@ -2880,6 +2936,8 @@ def cmd_send(args):
     Exit code: 0 = completed (pattern matched), 1 = timed out or failed.
     """
     _maybe_auto_login(args)
+    # Auto-login failed or backed off: do not type the command into getty.
+    args.refuse_at_login = not getattr(args, 'no_login', False)
 
     # ── Fan-out: send to ALL running daemons ──────────────────────────────────
     if args.all:
@@ -2946,6 +3004,14 @@ def cmd_send(args):
         sys.exit(0 if not result.get('timed_out') else 1)
 
 
+def _shell_text_at_login(st: dict, cmd: str) -> bool:
+    """True if `cmd` looks like a shell command and the console is at login/password."""
+    cst = st.get('state', '')
+    if cst == 'QUIET':
+        cst = st.get('quiet_from', '')
+    return cst in ('LOGIN', 'PASSWORD') and (' ' in cmd or ';' in cmd)
+
+
 def _send_impl(args):
     """Core send implementation. Shared by cmd_send, _do_send, and cmd_connect.
 
@@ -3008,6 +3074,14 @@ def _send_impl(args):
             print(f"{args.device}: console is in U-Boot — input interrupts "
                   f"autoboot / runs as a U-Boot command, not a shell command. "
                   f"Send 'boot' to resume Linux.", file=sys.stderr)
+        elif getattr(args, 'refuse_at_login', False) and _shell_text_at_login(_stj, cmd):
+            _at = _cst if _cst != 'QUIET' else _stj.get('quiet_from')
+            print(f"{args.device}: console is at a {_at} prompt and is not logged "
+                  f"in — refusing to type a shell command into it. Log in first "
+                  f"(serial-agent login {args.device} --user "
+                  f"{_resolve_login_user(_stj)}), or pass --no-login to type it "
+                  f"anyway.", file=sys.stderr)
+            sys.exit(1)
         elif _cst in ('LOGIN', 'PASSWORD') and (' ' in cmd or ';' in cmd):
             _who = _resolve_login_user(_stj)
             print(f"{args.device}: console is at a {_cst} prompt — this command "
@@ -3167,6 +3241,12 @@ def cmd_watch(args):
     # login prompt itself (--until 'login:' is a normal boot-capture pattern).
     if args.send:
         _maybe_auto_login(args)
+        if not getattr(args, 'no_login', False) and \
+                _shell_text_at_login(_read_status(dev) or {}, args.send):
+            print(f'{dev}: console is at a login prompt and is not logged in — '
+                  f'refusing to type a shell command into it. Log in first, or '
+                  f'pass --no-login to type it anyway.', file=sys.stderr)
+            sys.exit(2)
 
     # Open the read end FIRST (non-blocking) so the daemon can attach its write
     # end and nothing emitted by --send is missed. Snapshot stream.log's end as
@@ -3917,6 +3997,94 @@ def cmd_reboot(args):
     sys.exit(_reboot_exit_code(went_down, state))
 
 
+RE_LOGIN_BEHIND = re.compile(r'(login|Username)\s*:\s*(\[\s*\d+\.\d+\].*)?$', re.I)
+
+
+def _login_behind_printk(device) -> bool:
+    """True if the last console prompt is a login prompt followed only by printks.
+
+    The state machine reads the last line, so printks after `login:` keep the
+    state at BOOTING while getty is waiting for a user name.
+    """
+    bf = devdir(device) / 'stream.log'
+    if not bf.exists():
+        return False
+    try:
+        with open(bf, 'rb') as f:
+            f.seek(max(0, bf.stat().st_size - 4096))
+            tail = f.read().decode('utf-8', errors='replace')
+    except OSError:
+        return False
+    lines = [_strip_ansi(RE_TIMESTAMP.sub('', l)).replace('\r', '').strip()
+             for l in tail.split('\n')]
+    for i in range(len(lines) - 1, -1, -1):
+        if RE_LOGIN_BEHIND.search(lines[i]) and not RE_KERNEL_TS.match(lines[i]):
+            return all(not l or RE_KERNEL_TS.match(l) for l in lines[i + 1:])
+    return False
+
+
+def cmd_ctrl(args):
+    """Type a control character (Ctrl-C by default) into the console, no wait."""
+    key = (args.key or 'c').strip()
+    if len(key) != 1 or not ('@' <= key.upper() <= '_'):
+        print(f'ctrl: KEY must be one character from @ A-Z [ \\ ] ^ _, got {key!r}',
+              file=sys.stderr)
+        sys.exit(2)
+    if not _daemon_running(args.device):
+        print(f'no daemon for {args.device}', file=sys.stderr); sys.exit(1)
+    if not _write_input(args.device, bytes([ord(key.upper()) - 64])):
+        print(f'{args.device}: daemon not accepting input', file=sys.stderr); sys.exit(1)
+    _log_op(args.device, 'ctrl', key=key)
+    print(f'sent Ctrl-{key.upper()}')
+
+
+def cmd_break(args):
+    """Send a serial BREAK, optionally followed by a magic SysRq key."""
+    dev = args.device
+    if not _daemon_running(dev):
+        print(f'no daemon for {dev}', file=sys.stderr); sys.exit(1)
+    cf = devdir(dev) / 'control.fifo'
+    if not cf.exists():
+        print(f'{dev}: the running daemon predates BREAK support; restart it '
+              f'(serial-agent stop {dev} && serial-agent start {dev} '
+              f'--idle-timeout 0)', file=sys.stderr)
+        sys.exit(2)
+    st = _read_status(dev) or {}
+    if str(st.get('via', 'direct')).startswith('tcp:'):
+        print(f'{dev}: daemon reaches the port over TCP, which carries no BREAK',
+              file=sys.stderr)
+        sys.exit(2)
+    if args.sysrq and len(args.sysrq) != 1:
+        print('break: --sysrq takes one key', file=sys.stderr); sys.exit(2)
+    before = st.get('breaks_sent', 0) or 0
+    try:
+        fd = os.open(str(cf), os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, b'break\n')
+        finally:
+            os.close(fd)
+    except OSError:
+        print(f'{dev}: daemon not accepting control commands', file=sys.stderr)
+        sys.exit(1)
+    deadline = time.time() + 2.0
+    done = False
+    while time.time() < deadline:
+        if ((_read_status(dev) or {}).get('breaks_sent', 0) or 0) > before:
+            done = True
+            break
+        time.sleep(0.02)
+    if not done:
+        print(f'{dev}: BREAK not confirmed by the daemon (port not held?)',
+              file=sys.stderr)
+        sys.exit(1)
+    if args.sysrq and not _write_input(dev, args.sysrq.encode()):
+        print(f'{dev}: BREAK sent, but the SysRq key could not be written',
+              file=sys.stderr)
+        sys.exit(1)
+    _log_op(dev, 'break', sysrq=args.sysrq)
+    print('sent BREAK' + (f' + SysRq {args.sysrq}' if args.sysrq else ''))
+
+
 def cmd_login(args):
     """Handle the board login sequence (username + optional password).
 
@@ -3953,10 +4121,12 @@ def cmd_login(args):
         state = _st.get('state', 'UNKNOWN')
         if state == 'SHELL' or (state == 'QUIET' and _st.get('quiet_from') == 'SHELL'):
             print(f'Logged in: state=SHELL (autologin)'); return
-    if state == 'BOOTING':
+    if state == 'BOOTING' and not _login_behind_printk(device):
         _wait_state(device, 'LOGIN', getattr(args, 'timeout', 90) or 90)
         _st = json.loads(sf.read_text())
         state = _st.get('state', 'UNKNOWN')
+    if state == 'BOOTING' and _login_behind_printk(device):
+        state = 'LOGIN'
     # A console that went quiet AT a login prompt is still at it — treat the
     # parked state as the real one, or auto-login is inert for the commonest case.
     if state == 'QUIET' and _st.get('quiet_from') in ('LOGIN', 'PASSWORD'):
@@ -4004,6 +4174,48 @@ def _get_host_ip_for(board_ip):
         s.close()
 
 
+def _write_input(device, data: bytes) -> bool:
+    """Write raw bytes to the daemon's input.fifo. False if nothing is reading it."""
+    try:
+        fd = os.open(str(devdir(device) / 'input.fifo'), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, data)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _single_file_server(host_path, port=0):
+    """HTTP server on 0.0.0.0 that serves `host_path` at /<name> and nothing else."""
+    import http.server, urllib.parse
+    host_path = Path(host_path)
+    want = '/' + urllib.parse.quote(host_path.name)
+
+    class OneFileHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(host_path.parent), **kw)
+        def _allowed(self):
+            return self.path.split('?', 1)[0] == want
+        def do_GET(self):
+            if self._allowed():
+                return super().do_GET()
+            self.send_error(404)
+        def do_HEAD(self):
+            if self._allowed():
+                return super().do_HEAD()
+            self.send_error(404)
+        def log_message(self, *_):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(('0.0.0.0', port), OneFileHandler)
+    srv.daemon_threads = True
+    return srv
+
+
 def _upload_via_network(args):
     """Upload via temporary HTTP server — ~1MB/s vs ~1KB/s for serial base64.
     Board needs network access and wget. Inspired by Hermes deploy_serial.py pattern."""
@@ -4031,18 +4243,9 @@ def _upload_via_network(args):
     if not host_ip:
         print(f'Cannot find host IP on same subnet as {board_ip}', file=sys.stderr); sys.exit(1)
 
-    # Start temporary HTTP server serving just this file's directory
-    serve_dir = str(host_path.parent)
-    port = args.http_port
-
-    class SilentHandler(http.server.SimpleHTTPRequestHandler):
-        def __init__(self, *a, **kw):
-            super().__init__(*a, directory=serve_dir, **kw)
-        def log_message(self, *_): pass  # suppress logs
-
-    httpd = http.server.HTTPServer(('0.0.0.0', port), SilentHandler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    httpd = _single_file_server(host_path, args.http_port)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     url = f'http://{host_ip}:{port}/{host_path.name}'
     size = host_path.stat().st_size
@@ -4066,10 +4269,13 @@ def _upload_via_network(args):
             else:
                 print(f'Size mismatch: expected {size}, got {actual!r}', file=sys.stderr)
         else:
+            # A stalled wget still owns the console; interrupt it.
+            _write_input(args.device, b'\x03')
             print('Upload timed out or failed', file=sys.stderr)
         sys.exit(1)
     finally:
         httpd.shutdown()
+        httpd.server_close()
 
 
 def _trailing_int(text):
@@ -4864,6 +5070,30 @@ def cmd_test(args):
                   f'out={p_out!r} err={p_err!r}')
         else:
             fail('watch waits out a half-read line before a $-anchored match', 'no output.fifo')
+
+        # ── Test 9c: ctrl types a control byte; break is confirmed ─────────
+        del recv_buf[:]
+        r = subprocess.run([sys.argv[0], 'ctrl', vdev], capture_output=True,
+                           text=True, env=env, timeout=10)
+        _dl = time.time() + 2
+        while time.time() < _dl and not any(b'\x03' in b for b in recv_buf):
+            time.sleep(0.02)
+        check(r.returncode == 0 and any(b'\x03' in b for b in recv_buf),
+              'ctrl delivers Ctrl-C to the board', f'rc={r.returncode} {r.stderr!r}')
+        r = subprocess.run([sys.argv[0], 'ctrl', vdev, 'cc'], capture_output=True,
+                           text=True, env=env, timeout=10)
+        check(r.returncode == 2, 'ctrl rejects a multi-character key', f'rc={r.returncode}')
+        del recv_buf[:]
+        r = subprocess.run([sys.argv[0], 'break', vdev, '--sysrq', 'h'],
+                           capture_output=True, text=True, env=env, timeout=10)
+        _bs = json.loads((Path(env['SERIAL_AGENT_BASE']) / Path(vdev).name /
+                          'status.json').read_text()).get('breaks_sent')
+        _dl = time.time() + 2
+        while time.time() < _dl and not any(b'h' in b for b in recv_buf):
+            time.sleep(0.02)
+        check(r.returncode == 0 and _bs == 1 and any(b'h' in b for b in recv_buf),
+              'break is confirmed by the daemon and followed by the SysRq key',
+              f'rc={r.returncode} breaks_sent={_bs} {r.stdout!r} {r.stderr!r}')
 
         # ── Test 10: human_session blocks cmd_stop; --force overrides ──────
         hs = Path(env['SERIAL_AGENT_BASE']) / Path(vdev).name / 'human_session'
@@ -5677,6 +5907,15 @@ def main():
 
     sp = sub.add_parser('clean'); sp.set_defaults(func=cmd_clean)
     sp.add_argument('device', nargs='?', default=None)
+
+    sp = sub.add_parser('ctrl', help='Type a control character (default Ctrl-C), no wait')
+    dev(sp); sp.set_defaults(func=cmd_ctrl)
+    sp.add_argument('key', nargs='?', default='c', help='Letter: c (default), d, z, \\ ...')
+
+    sp = sub.add_parser('break', help='Send a serial BREAK (direct ports only)')
+    dev(sp); sp.set_defaults(func=cmd_break)
+    sp.add_argument('--sysrq', metavar='KEY', default=None,
+                    help='Magic SysRq key to type after the BREAK, e.g. b, s, t')
 
     sp = sub.add_parser('ops', help='Print recent operations from ops.log')
     dev(sp); sp.set_defaults(func=cmd_ops)
