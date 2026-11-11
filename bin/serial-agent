@@ -490,6 +490,11 @@ def _clean_output(raw_lines: list, sent_cmd: str = '') -> tuple:
                             break
                     else:
                         break
+            if not matched and consumed != cmd_stripped:
+                # A wrap that repeats a character, or a $ / > prompt.
+                _n = _echo_span(raw_lines[_kpre:], cmd_stripped)
+                if _n:
+                    skip = _n
             lines = lines[skip:]
     lines = lines_pre + lines
 
@@ -1578,6 +1583,46 @@ def _seeks_prompt(pat, pattern: str) -> bool:
     return bool(re.search(r'\w+@[\w.\-]+\S*[#$>]', pattern))
 
 
+def _echo_span(lines: list, cmd: str) -> int:
+    """Number of leading `lines` that spell out the complete echo of `cmd`, else 0.
+
+    Accepts a leading shell or U-Boot prompt, a wrap that is a bare CR or LF,
+    and the character the line editor repeats after a wrap ("firmwar\\rre").
+    Returns 0 unless the whole command is assembled and its last line ends there.
+    """
+    norm = re.sub(r'\s+', '', _strip_ansi(cmd or ''))
+    if not norm:
+        return 0
+    acc = None                      # None until the first segment is matched
+    for i, line in enumerate(lines):
+        bare = RE_TIMESTAMP.sub('', _strip_ansi(line))
+        for seg in bare.split('\r'):
+            seg = re.sub(r'\s+', '', seg)
+            if not seg:
+                continue
+            if acc is not None and len(acc) == len(norm):
+                return 0            # more text on the line after the echo
+            if acc is None:
+                starts = [0] + [j + 1 for j, c in enumerate(seg) if c in '#$>'
+                                and (j < 2 or RE_SHELL2.search(seg[:j + 1])
+                                     or RE_UBOOT.search(seg[:j + 1]))]
+                for k in starts:
+                    if seg[k:] and norm.startswith(seg[k:]):
+                        acc = seg[k:]
+                        break
+                else:
+                    return 0
+            elif norm.startswith(acc + seg):
+                acc += seg
+            elif seg[:1] == acc[-1:] and norm.startswith(acc + seg[1:]):
+                acc += seg[1:]
+            else:
+                return 0
+        if acc is not None and len(acc) == len(norm):
+            return i + 1
+    return 0
+
+
 def _echo_free(text: str, cmd: str) -> str:
     """Drop the terminal's echo of `cmd` from the front of `text`.
 
@@ -1594,6 +1639,13 @@ def _echo_free(text: str, cmd: str) -> str:
     if not norm:
         return text
     lines = text.split('\n')
+    _k = 0
+    while _k < len(lines) and RE_KERNEL_TS.match(
+            RE_TIMESTAMP.sub('', _strip_ansi(lines[_k])).strip()):
+        _k += 1
+    _n = _echo_span(lines[_k:], cmd)
+    if _n:
+        return '\n'.join(lines[:_k] + lines[_k + _n:])
     acc, i, kept = '', 0, []
     while i < len(lines) and len(acc) < len(norm):
         bare = RE_TIMESTAMP.sub('', _strip_ansi(lines[i]))
@@ -2780,8 +2832,11 @@ def _maybe_auto_login(args):
                             # spend several times the caller's own budget.
                             timeout=max(10.0, min(30.0,
                                         getattr(args, 'timeout', 30.0) or 30.0)))
+    import contextlib
     try:
-        cmd_login(ns)
+        # stdout belongs to the caller's result (JSON for send/watch/run)
+        with contextlib.redirect_stdout(sys.stderr):
+            cmd_login(ns)
     except SystemExit:
         pass
     st2 = _read_status(device)
@@ -3345,7 +3400,7 @@ def _wait_state(device, state_csv, timeout, print_output=True):
     if sf.exists():
         s = json.loads(sf.read_text())
         if s.get('state', '') in targets:
-            if print_output: print(f'ALREADY  state={s["state"]}')
+            if print_output: print(f'ALREADY  state={s["state"]}', flush=True)
             return True
 
     deadline = time.time() + timeout
@@ -3355,7 +3410,7 @@ def _wait_state(device, state_csv, timeout, print_output=True):
 
     while time.time() < deadline:
         if not _daemon_running(device):
-            if print_output: print(f'DAEMON_DIED  state=DEAD')
+            if print_output: print(f'DAEMON_DIED  state=DEAD', flush=True)
             return False
 
         if use_inotify:
@@ -3378,7 +3433,7 @@ def _wait_state(device, state_csv, timeout, print_output=True):
         if sf.exists():
             cur = json.loads(sf.read_text()).get('state', '')
             if cur in targets:
-                if print_output: print(f'REACHED  state={cur}  (via status.json)')
+                if print_output: print(f'REACHED  state={cur}  (via status.json)', flush=True)
                 return True
 
         if not ef.exists(): continue
@@ -3390,11 +3445,11 @@ def _wait_state(device, state_csv, timeout, print_output=True):
             for line in new_lines.splitlines():
                 m = re.search(r'→\s+(\w+)', line)
                 if m and m.group(1) in targets:
-                    if print_output: print(f'REACHED  {line.strip()}')
+                    if print_output: print(f'REACHED  {line.strip()}', flush=True)
                     return True
 
     state = json.loads(sf.read_text()).get('state', '?') if sf.exists() else '?'
-    if print_output: print(f'TIMEOUT  state={state}  waited={timeout}s  target={state_csv}')
+    if print_output: print(f'TIMEOUT  state={state}  waited={timeout}s  target={state_csv}', flush=True)
     return False
 
 
@@ -3895,8 +3950,11 @@ def cmd_login(args):
     _wait_state(device, 'SHELL', min(15.0, _budget))
     state = json.loads(sf.read_text()).get('state', '?') if sf.exists() else '?'
     _record_login_attempt(device, user, state == 'SHELL')
-    print(f'Logged in as {user}: state={state}')
-    sys.exit(0 if state == 'SHELL' else 1)
+    if state == 'SHELL':
+        print(f'Logged in as {user}: state={state}')
+        sys.exit(0)
+    print(f'Login as {user} failed: state={state}', file=sys.stderr)
+    sys.exit(1)
 
 
 def _get_host_ip_for(board_ip):
@@ -4032,7 +4090,7 @@ def cmd_upload(args):
     size = len(data)
 
     if not args.quiet:
-        print(f'Uploading {host_path.name} ({size} bytes) → {board_path}')
+        print(f'Uploading {host_path.name} ({size} bytes) → {board_path}', flush=True)
 
     if _human_session_active(device) and not args.quiet:
         print(f'NOTE: human tio session active — upload bytes will appear in the terminal',
@@ -5574,6 +5632,8 @@ def main():
             args.device = f'/dev/ttyUSB{args.device}'
         elif re.match(r'^tty\w+$', args.device):
             args.device = f'/dev/{args.device}'
+        elif re.match(r'^(USB|ACM|S|AMA|GS)\d+$', args.device):
+            args.device = f'/dev/tty{args.device}'
     _max_t = int(os.environ.get('SERIAL_AGENT_MAX_TIMEOUT', '0') or '0')
     if _max_t > 0 and hasattr(args, 'timeout'):
         args.timeout = min(args.timeout, float(_max_t))

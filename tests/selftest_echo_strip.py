@@ -15,8 +15,8 @@ AGENT = next(p for p in (os.path.join(HERE, 'serial-agent'),
 sa = SourceFileLoader('sa', AGENT).load_module()
 
 fails = []
-def check(name, cond):
-    print(f"  {'PASS' if cond else 'FAIL'}  {name}")
+def check(name, cond, detail=''):
+    print(f"  {'PASS' if cond else 'FAIL'}  {name}" + (f'  ({detail})' if not cond and detail else ''))
     if not cond: fails.append(name)
 
 ef = getattr(sa, '_echo_free', None)
@@ -53,6 +53,34 @@ if callable(ef):
     check('a printk before the echo still lets the echo be dropped',
           'DONE' not in kecho and 'remoteproc0: kicked' in kecho)
 
+    # the line editor repeats the last character after a wrap (raw bytes,
+    # i.MX8MP 2026-11-10 and AM62D 2026-09-06)
+    wcmd = 'dmesg | grep -i -E "firmware info|underflow" | head -3; echo ENDK'
+    wraw = ('root@imx8mpevk:~# dmesg | grep -i -E "firmwar\rre info|underflow"'
+            ' | head -3; echo ENDK\n')
+    check('a CR wrap that repeats a character is still the echo',
+          'ENDK' not in ef(wraw, wcmd))
+    check('an LF wrap that repeats a character is still the echo',
+          'DONE' not in ef('root@x:~# cat /sys/paramet\nters/period_us; echo DONE\n',
+                           'cat /sys/parameters/period_us; echo DONE'))
+    for pr in ('sen@op5-plus:~$ ', 'debian@BeagleBone:~$ ', 'U-Boot> '):
+        check(f'a {pr.strip()!r} prompt is stripped from the echo',
+              'DONE' not in ef(pr + 'uname -r; echo DONE\r\n', 'uname -r; echo DONE'))
+    check('output after a $-prompt echo survives',
+          ef('sen@h:~$ echo DONE\nDONE\n', 'echo DONE').strip() == 'DONE')
+    check('a line that is not the echo is untouched',
+          ef('price: $echo\nDONE\n', 'echo DONE') == 'price: $echo\nDONE\n')
+
+sp = getattr(sa, '_echo_span', None)
+check('_echo_span exists', callable(sp))
+if callable(sp):
+    check('_echo_span: incomplete echo is not an echo',
+          sp(['root@x:~# echo DO'], 'echo DONE') == 0)
+    check('_echo_span: text after the command on the same line is not an echo',
+          sp(['root@x:~# echo DONE; extra'], 'echo DONE') == 0)
+    check('_echo_span: wrapped echo spans two lines',
+          sp(['root@x:~# echo MARK', 'ER_END', 'MARKER_END'], 'echo MARKER_END') == 2)
+
 co = getattr(sa, '_clean_output', None)
 check('_clean_output exists', callable(co))
 if callable(co):
@@ -64,6 +92,11 @@ if callable(co):
           'uname -r' not in out and '6.18.38' in out and rc == 0)
     check('_clean_output keeps the printk that preceded the echo',
           'remoteproc0: kicked' in out)
+    out, _ = co(['root@imx8mpevk:~# dmesg | grep -i -E "firmwar', 're info|underflow"'
+                 ' | head -3; echo ENDK', '[  1.0] fw: firmware info', 'ENDK'],
+                'dmesg | grep -i -E "firmware info|underflow" | head -3; echo ENDK')
+    check('_clean_output drops a wrapped echo with a repeated character',
+          out == '[  1.0] fw: firmware info\nENDK', repr(out))
     out, _ = co(["[12:00:00.000] [  1.0] a", "[12:00:00.001] [  1.1] b"], "uname -r")
     check('_clean_output keeps kernel lines when there is no echo',
           out == '[  1.0] a\n[  1.1] b')
