@@ -72,8 +72,9 @@ if [[ "${1:-}" == "--json" ]]; then
         hostname="${probe_id:-$board}"
         alias_val="${_dev_alias[${DEVS[$i]}]:-}"
         label="${label//\"/\'}"; hostname="${hostname//\"/\'}"; alias_val="${alias_val//\"/\'}"
-        printf '%s\n  {"device":"%s","devname":"%s","chip":"%s","serial":"%s","port":%d,"state":"%s","baud":%d,"label":"%s","hostname":"%s","alias":"%s"}' \
-            "$sep" "${DEVS[$i]}" "$devname" "${CHIPS[$i]}" "${SERS[$i]}" \
+        adapter="${ADAPTERS[$i]//\\/\\\\}"; adapter="${adapter//\"/\\\"}"
+        printf '%s\n  {"device":"%s","devname":"%s","chip":"%s","adapter":"%s","serial":"%s","port":%d,"state":"%s","baud":%d,"label":"%s","hostname":"%s","alias":"%s"}' \
+            "$sep" "${DEVS[$i]}" "$devname" "${CHIPS[$i]}" "$adapter" "${SERS[$i]}" \
             "${PORT_IDX[$dev]:-0}" "$state" "$baud_raw" "$label" "$hostname" "$alias_val"
         sep=","
     done
@@ -121,8 +122,8 @@ fi
 
 # ── Human display ───────────────────────────────────────────────────────────────
 echo -e "${BOLD}USB Serial Port Discovery${NC}  $(date '+%Y-%m-%d %H:%M:%S')\n"
-printf "  ${BOLD}%-1s  %-${dev_w}s  %-6s    %-${board_w}s  %-${chip_w}s  %-5s  %s${NC}\n" \
-    "·" "Port" "Status" "Board" "Chip" "P#" "Baud"
+printf "  ${BOLD}%-1s  %-${dev_w}s  %-6s    %-${board_w}s  %-${chip_w}s  %-${adapter_w}s  %-5s  %s${NC}\n" \
+    "·" "Port" "Status" "Board" "Chip" "Adapter" "P#" "Baud"
 _print_rule
 
 display_order
@@ -154,9 +155,11 @@ for i in "${_disp_order[@]}"; do
     [[ "$state" == "LIVE" || "$state" == "OPEN" ]] && baud_col=$(baud_display "$baud")
     [[ -n "$alias" ]] && baud_col+="${baud_col:+ }${CYAN}→${alias}${NC}"
 
-    printf "  %b  %b%-${dev_w}s${NC}  %b%-6s${NC}    %s  %s  %-5s  %b\n" \
+    printf -v adapter_col "%-${adapter_w}s" "${ADAPTERS[$i]}"
+    [[ -n "${_active_ser[$ser]+x}" ]] || adapter_col="${DIM}${adapter_col}${NC}"
+    printf "  %b  %b%-${dev_w}s${NC}  %b%-6s${NC}    %s  %s  %s  %-5s  %b\n" \
         "$sym" "$dc" "$devname" "$sc" "$state" \
-        "$board_col" "$chip_col" "${DEVICE_IDX[$ser]:-0}-p${PORT_IDX[$dev]:-0}" "$baud_col"
+        "$board_col" "$chip_col" "$adapter_col" "${DEVICE_IDX[$ser]:-0}-p${PORT_IDX[$dev]:-0}" "$baud_col"
 done
 
 (( ${#DEVS[@]} == 0 )) && echo -e "${RED}No serial devices found.${NC}"

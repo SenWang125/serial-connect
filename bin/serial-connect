@@ -502,11 +502,12 @@ if [[ "${1:-}" == "--label" ]]; then
 fi
 
 # ── Dynamic column widths (single pass) ───────────────────────────────────────
-dev_w=6; chip_w=6; board_w=6
+dev_w=6; chip_w=6; adapter_w=7; board_w=6
 for i in "${!DEVS[@]}"; do
     dn=$(basename "${DEVS[$i]}")
     (( ${#dn}        > dev_w  )) && dev_w=${#dn}
     (( ${#CHIPS[$i]} > chip_w )) && chip_w=${#CHIPS[$i]}
+    (( ${#ADAPTERS[$i]} > adapter_w )) && adapter_w=${#ADAPTERS[$i]}
     ser="${SERS[$i]}"
     if [[ -n "${BOARD_ID[$ser]+x}" ]]; then
         (( ${#BOARD_ID[$ser]} > board_w )) && board_w=${#BOARD_ID[$ser]}
@@ -516,13 +517,13 @@ for i in "${!DEVS[@]}"; do
         (( fb > board_w )) && board_w=$fb
     fi
 done
-(( dev_w++ )); (( chip_w++ )); (( board_w++ ))
-rule_w=$(( 2 + 1 + 5 + dev_w + 2 + 6 + 4 + board_w + 2 + chip_w + 2 + 5 + 13 ))
+(( dev_w++ )); (( chip_w++ )); (( adapter_w++ )); (( board_w++ ))
+rule_w=$(( 2 + 1 + 5 + dev_w + 2 + 6 + 4 + board_w + 2 + chip_w + 2 + adapter_w + 2 + 5 + 13 ))
 
 # ── Menu ───────────────────────────────────────────────────────────────────────
 echo -e "${BOLD}Select serial port:${NC}\n"
-printf "  ${BOLD}%-1s  %-4s  %-${dev_w}s  %-6s    %-${board_w}s  %-${chip_w}s  %-5s  %s${NC}\n" \
-    "·" "  #" "Port" "Status" "Board" "Chip" "P#" "Baud"
+printf "  ${BOLD}%-1s  %-4s  %-${dev_w}s  %-6s    %-${board_w}s  %-${chip_w}s  %-${adapter_w}s  %-5s  %s${NC}\n" \
+    "·" "  #" "Port" "Status" "Board" "Chip" "Adapter" "P#" "Baud"
 printf '─%.0s' $(seq 1 "$rule_w"); echo
 
 display_order
@@ -555,14 +556,16 @@ for i in "${_disp_order[@]}"; do
     if [[ -n "${_active_ser[$ser]+x}" ]]; then
         board_col=$(printf "%-${board_w}s" "$board_name")
         chip_col=$(printf "%-${chip_w}s" "$chip")
+        adapter_col=$(printf "%-${adapter_w}s" "${ADAPTERS[$i]}")
     else
         board_col="${DIM}$(printf "%-${board_w}s" "$board_name")${NC}"
         chip_col="${DIM}$(printf "%-${chip_w}s" "$chip")${NC}"
+        adapter_col="${DIM}$(printf "%-${adapter_w}s" "${ADAPTERS[$i]}")${NC}"
     fi
     baud_col=""; [[ "$state" == "LIVE" || "$state" == "OPEN" ]] && baud_col=$(baud_display "$baud")
-    printf "  %b  %b%3d)${NC}  %b%-${dev_w}s${NC}  %b%-6s${NC}    %s  %s  %b%-5s${NC}  %s\n" \
+    printf "  %b  %b%3d)${NC}  %b%-${dev_w}s${NC}  %b%-6s${NC}    %s  %s  %s  %b%-5s${NC}  %s\n" \
         "$sym" "$BOLD" "$row" "$dc" "$devname" "$sc" "$state" \
-        "$board_col" "$chip_col" "$pc" "${DEVICE_IDX[$ser]:-0}-p${PORT_IDX[$dev]:-0}" "$baud_col"
+        "$board_col" "$chip_col" "$adapter_col" "$pc" "${DEVICE_IDX[$ser]:-0}-p${PORT_IDX[$dev]:-0}" "$baud_col"
     (( row++ ))
 done
 

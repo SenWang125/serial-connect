@@ -662,6 +662,37 @@ def _find_tty_by_identity(ident: str) -> str:
     return ''
 
 
+def _adapter_name(vendor: str, product: str) -> str:
+    """Adapter name from the USB manufacturer and product strings.
+
+    "vendor product", without parenthesised text and without the vendor when the
+    product already starts with it. Same rule as serial-common.sh adapter_name.
+    """
+    prev = None
+    while prev != product:
+        prev, product = product, re.sub(r'\([^)]*\)', '', product, count=1)
+    vendor, product = ' '.join(vendor.split()), ' '.join(product.split())
+    if vendor and not (product.lower() + ' ').startswith(vendor.lower() + ' '):
+        product = f'{vendor} {product}'.strip()
+    return product
+
+
+def _sysfs_adapter(name: str) -> str:
+    """Adapter name of the USB device behind tty `name`, or '' if not USB."""
+    dev = os.path.join(SYSFS_ROOT, 'class', 'tty', name, 'device')
+    if not os.path.exists(dev):
+        return ''
+    cur = os.path.realpath(dev)
+    top = os.path.realpath(SYSFS_ROOT)
+    while len(cur) > len(top):
+        parent = os.path.dirname(cur)
+        if ':' in os.path.basename(cur) and os.path.exists(os.path.join(parent, 'idVendor')):
+            return _adapter_name(_sysfs_attr(parent, 'manufacturer'),
+                                 _sysfs_attr(parent, 'product'))
+        cur = parent
+    return ''
+
+
 class AdapterGone(OSError):
     """The daemon's adapter is not attached; `state` is GONE or ID-CHANGED."""
 
@@ -4776,12 +4807,14 @@ def cmd_list(args):
             except Exception: pass
         if via == 'direct' and len(_device_holders(dev_path)) > 1:
             state = 'SPLIT!'
-        rows.append((ddir.name, state, via, buf_lines, prompt))
+        adapter = _sysfs_adapter(os.path.basename(os.path.realpath(dev_path)))
+        rows.append((ddir.name, state, via, buf_lines, prompt, adapter))
     if not rows:
         print('No daemons running'); return
     if args.json:
         print(json.dumps([{'device': f'/dev/{r[0]}', 'state': r[1], 'via': r[2],
-                           'buf_lines': r[3], 'prompt': r[4]} for r in rows], indent=2))
+                           'buf_lines': r[3], 'prompt': r[4], 'adapter': r[5]}
+                          for r in rows], indent=2))
         return
     G='\033[32m'; C='\033[36m'; Y='\033[33m'; D='\033[2m'; R='\033[31m'; B='\033[1m'; N='\033[0m'
     def _state_fmt(s):
@@ -4793,10 +4826,11 @@ def cmd_list(args):
             return f'{R}{s:<9}{N}'
         if s == 'FROZEN':               return f'{Y}{s:<9}{N}'
         return f'{D}{s:<9}{N}'
-    print(f'{B}{"Device":<14} {"State":<9} {"Via":<28} {"Buf":>5}  Prompt{N}')
-    print('─' * 74)
-    for name, state, via, buf_lines, prompt in rows:
-        print(f'{name:<14} {_state_fmt(state)} {via:<28} {buf_lines:>5}  {D}{prompt}{N}')
+    aw = max([len('Adapter')] + [len(r[5]) for r in rows])
+    print(f'{B}{"Device":<14} {"State":<9} {"Adapter":<{aw}} {"Via":<28} {"Buf":>5}  Prompt{N}')
+    print('─' * (75 + aw))
+    for name, state, via, buf_lines, prompt, adapter in rows:
+        print(f'{name:<14} {_state_fmt(state)} {adapter:<{aw}} {via:<28} {buf_lines:>5}  {D}{prompt}{N}')
 
 
 def cmd_ops(args):

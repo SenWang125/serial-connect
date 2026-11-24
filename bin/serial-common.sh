@@ -601,10 +601,25 @@ run_probes() {
     kill -9 "$wdog" 2>/dev/null; wait "$wdog" 2>/dev/null
 }
 
+# ── adapter_name ──────────────────────────────────────────────────────────────
+# Print the adapter's name from udev's ID_VENDOR_ENC and ID_MODEL_ENC (\xHH
+# escaped USB strings): "vendor product", without parenthesised text and
+# without the vendor when the product already starts with it.
+# Same rule as serial-agent's _adapter_name().
+adapter_name() {
+    local _v _m _w
+    printf -v _v '%b' "$1"; printf -v _m '%b' "$2"
+    while [[ "$_m" =~ ^(.*)\([^\)]*\)(.*)$ ]]; do _m="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"; done
+    read -ra _w <<< "$_v"; _v="${_w[*]}"
+    read -ra _w <<< "$_m"; _m="${_w[*]}"
+    if [[ -n "$_v" && "${_m,,} " != "${_v,,} "* ]]; then _m="$_v${_m:+ $_m}"; fi
+    printf '%s' "$_m"
+}
+
 # ── enumerate_devices ─────────────────────────────────────────────────────────
-# Populate DEVS VIDS PIDS SERS IFNS IFSTRS CHIPS LABELS BAUDS arrays.
+# Populate DEVS VIDS PIDS SERS IFNS IFSTRS CHIPS ADAPTERS LABELS BAUDS arrays.
 enumerate_devices() {
-    declare -ga DEVS VIDS PIDS SERS IFNS IFSTRS CHIPS LABELS BAUDS
+    declare -ga DEVS VIDS PIDS SERS IFNS IFSTRS CHIPS ADAPTERS LABELS BAUDS
 
     local -a dev_list=()
     for dev in $(ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null | sort -V); do
@@ -622,13 +637,15 @@ enumerate_devices() {
 
     local idx=0
     for dev in "${dev_list[@]}"; do
-        local vid="" pid="" ser="" ifn=""
+        local vid="" pid="" ser="" ifn="" venc="" menc=""
         while IFS='=' read -r key val; do
             case "$key" in
                 ID_VENDOR_ID)         vid="$val" ;;
                 ID_MODEL_ID)          pid="$val" ;;
                 ID_SERIAL_SHORT)      ser="$val" ;;
                 ID_USB_INTERFACE_NUM) ifn="$val" ;;
+                ID_VENDOR_ENC)        venc="$val" ;;
+                ID_MODEL_ENC)         menc="$val" ;;
             esac
         done < "$_etmp/${dev##*/}"
         local vp="${vid}:${pid}"
@@ -642,6 +659,7 @@ enumerate_devices() {
         DEVS[$idx]="$dev";  VIDS[$idx]="$vid";  PIDS[$idx]="$pid"
         SERS[$idx]="$ser";  IFNS[$idx]="$ifn";  IFSTRS[$idx]=""
         CHIPS[$idx]="${CHIP_NAMES[$vp]:-${CHIP_WILDCARD[${vp%%:*}]:-$vp}}"
+        ADAPTERS[$idx]=$(adapter_name "$venc" "$menc")
         LABELS[$idx]="${CFG_LABEL[$ser]:-}"
         BAUDS[$idx]=$(get_baud "$vp" "$ser")
         (( idx++ )) || true
@@ -706,17 +724,18 @@ build_active_ser() {
 }
 
 # ── _build_column_widths ──────────────────────────────────────────────────────
-# Compute dev_w, chip_w, board_w, rule_w in one pass (no forks).
+# Compute dev_w, chip_w, adapter_w, board_w, rule_w in one pass (no forks).
 # Args: extra_rule_w — tool-specific padding added to rule_w
 #   serial-connect passes 5 (row-number column), serial-discover passes 0.
-# Sets globals: dev_w  chip_w  board_w  rule_w
+# Sets globals: dev_w  chip_w  adapter_w  board_w  rule_w
 _build_column_widths() {
     local _extra="${1:-0}" _i _dn _ser _sd _fb
-    dev_w=6; chip_w=6; board_w=6
+    dev_w=6; chip_w=6; adapter_w=7; board_w=6
     for _i in "${!DEVS[@]}"; do
         _dn="${DEVS[$_i]##*/}"
         (( ${#_dn}         > dev_w  )) && dev_w=${#_dn}
         (( ${#CHIPS[$_i]}  > chip_w )) && chip_w=${#CHIPS[$_i]}
+        (( ${#ADAPTERS[$_i]} > adapter_w )) && adapter_w=${#ADAPTERS[$_i]}
         _ser="${SERS[$_i]}"
         if [[ -n "${BOARD_ID[$_ser]+x}" ]]; then
             (( ${#BOARD_ID[$_ser]} > board_w )) && board_w=${#BOARD_ID[$_ser]}
@@ -726,8 +745,8 @@ _build_column_widths() {
             (( _fb > board_w )) && board_w=$_fb
         fi
     done
-    (( dev_w++ )); (( chip_w++ )); (( board_w++ ))
-    rule_w=$(( dev_w + board_w + chip_w + 37 + _extra ))
+    (( dev_w++ )); (( chip_w++ )); (( adapter_w++ )); (( board_w++ ))
+    rule_w=$(( dev_w + board_w + chip_w + adapter_w + 39 + _extra ))
 }
 
 # ── _render_board_chip ────────────────────────────────────────────────────────
