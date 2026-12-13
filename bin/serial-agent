@@ -693,6 +693,222 @@ def _sysfs_adapter(name: str) -> str:
     return ''
 
 
+# ── Device names ───────────────────────────────────────────────────────────────
+# A ttyUSBn/ttyACMn name is handed out by the kernel at enumeration and moves when
+# the USB bus renumbers. The adapter serial and interface number do not.
+RE_KERNEL_TTY = re.compile(r'^tty(USB|ACM)\d+$')
+RE_IDENTITY = re.compile(r'^usb:[0-9a-f]{4}:[0-9a-f]{4}:'
+                         r'(?:serial=(?P<serial>.+)|path=(?P<path>[^:]*))'
+                         r':if=\d+\.(?P<ifnum>\d+)$')
+RE_STABLE_NAME = re.compile(r'^(?P<name>[^:/\s]+?)(?::if(?P<ifnum>[0-9a-fA-F]{1,2}))?$')
+# Commands that act on a running daemon. Without one they exit 2.
+DAEMON_CMDS = frozenset({'alive', 'wait-alive', 'wait-state', 'read', 'tail', 'send',
+                         'expect', 'watch', 'wait', 'reboot', 'boot', 'login', 'upload',
+                         'run', 'health', 'ctrl', 'break', 'setbaud'})
+
+
+class DeviceError(Exception):
+    """A device argument names no usable console."""
+
+
+def _stable_name(ident: str, node: str = '') -> str:
+    """SERIAL:ifNN for a serial-numbered USB adapter, its by-path link for one
+    without a serial number, else ''."""
+    m = RE_IDENTITY.match(ident or '')
+    if not m:
+        return ''
+    if m['serial']:
+        return f"{m['serial']}:if{int(m['ifnum']):02x}"
+    if node:
+        try:
+            for link in sorted(Path(DEV_ROOT, 'serial', 'by-path').iterdir()):
+                if os.path.realpath(link) == os.path.realpath(node):
+                    return str(link)
+        except OSError:
+            pass
+    return ''
+
+
+def _usb_ttys() -> list:
+    """[(node, identity)] of every USB tty attached now."""
+    try:
+        names = sorted(os.listdir(os.path.join(SYSFS_ROOT, 'class', 'tty')))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        ident = _sysfs_identity(n)
+        if ident.startswith('usb:'):
+            out.append((os.path.join(DEV_ROOT, n), ident))
+    return out
+
+
+def _live_daemons() -> list:
+    """[(device, identity, node)] of every running daemon."""
+    out = []
+    try:
+        dirs = sorted(d for d in AGENT_BASE.iterdir() if (d / 'daemon.pid').exists())
+    except OSError:
+        return out
+    for d in dirs:
+        if not _daemon_running(d.name):
+            continue
+        try:
+            st = json.loads((d / 'status.json').read_text())
+        except (OSError, ValueError):
+            st = {}
+        ident = st.get('identity') or ''
+        if not ident:
+            try:
+                ident = (d / 'adapter.id').read_text().strip()
+            except OSError:
+                pass
+        out.append((st.get('device') or os.path.join(DEV_ROOT, d.name), ident,
+                    st.get('node') or ''))
+    return out
+
+
+def _label_serials(label: str) -> list:
+    """Adapter serial numbers labelled `label` in serial-boards.conf (exact, else any case)."""
+    confs: list = [_resolve_board_cfg()]
+    if str(_SCRIPT_DIR).startswith(('/usr/', '/opt/')):
+        confs.insert(0, Path('/etc/serial-boards.conf'))
+    pairs = []
+    for cfg in confs:
+        try:
+            lines = cfg.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            key, sep, val = line.split('#')[0].partition('=')
+            key, val = key.strip(), val.strip().split(':')[0].strip()
+            if sep and key and val and '_' not in key and ':' not in key:
+                pairs.append((key, val))
+    exact = [k for k, v in pairs if v == label]
+    return exact or [k for k, v in pairs if v.lower() == label.lower()]
+
+
+def _ident_serial(ident: str) -> str:
+    m = RE_IDENTITY.match(ident or '')
+    return (m['serial'] or '') if m else ''
+
+
+def _daemon_names(daemons: list) -> str:
+    return ', '.join(f"{_stable_name(i, n) or dev} ({os.path.basename(dev)})"
+                     for dev, i, n in daemons)
+
+
+def _no_daemon(what: str, ident: str, daemons: list, stable: str = '') -> DeviceError:
+    """The error for a console no daemon serves, naming where daemons do run."""
+    stable = stable or _stable_name(ident)
+    serial = _ident_serial(ident)
+    same = [d for d in daemons if serial and _ident_serial(d[1]) == serial]
+    msg = f"no daemon serves {what}{f' ({stable})' if stable and stable != what else ''}"
+    if same:
+        msg += f'\n  daemons on this adapter: {_daemon_names(same)}'
+    elif daemons:
+        msg += f'\n  running daemons: {_daemon_names(daemons)}'
+    msg += f"\n  start one: serial-agent start {stable or what}"
+    return DeviceError(msg)
+
+
+def _pick_daemon(what: str, found: list):
+    if len(found) > 1:
+        raise DeviceError(f'{len(found)} daemons serve {what}: {_daemon_names(found)}; '
+                          f'two readers split the byte stream, stop one')
+    return found[0][0] if found else None
+
+
+def _resolve_device(arg: str, cmd: str) -> str:
+    """Device path (the daemon's key) for a device argument.
+
+    Accepts SERIAL:ifNN, a serial-boards.conf LABEL:ifNN, a bare SERIAL or LABEL
+    when one interface has a daemon, any path such as /dev/serial/by-id/..., and,
+    for compatibility, ttyUSBn names and bare numbers, which print a warning
+    naming the stable form. Raises DeviceError when nothing matches, and, for
+    the DAEMON_CMDS, when no daemon serves the console.
+    """
+    need = cmd in DAEMON_CMDS
+    daemons = _live_daemons()
+    kernel_path = None
+    if re.fullmatch(r'\d+', arg):
+        kernel_path = os.path.join(DEV_ROOT, f'ttyUSB{arg}')
+        if not (os.path.exists(kernel_path) or (AGENT_BASE / f'ttyUSB{arg}').is_dir()) \
+                and any(_ident_serial(i) == arg
+                        for _, i in _usb_ttys() + [(d, i) for d, i, _ in daemons]):
+            kernel_path = None                       # an adapter serial number
+    elif re.fullmatch(r'tty\w+', arg):
+        kernel_path = os.path.join(DEV_ROOT, arg)
+    elif re.fullmatch(r'(USB|ACM|S|AMA|GS)\d+', arg):
+        kernel_path = os.path.join(DEV_ROOT, f'tty{arg}')
+
+    if kernel_path or '/' in arg:
+        path = kernel_path or arg
+        kernel = bool(RE_KERNEL_TTY.match(os.path.basename(path)))
+        exists = os.path.exists(path)
+        ident = _tty_identity(path) if exists else ''
+
+        def warn(i, node=''):
+            stable = _stable_name(i, node)
+            if kernel and stable:
+                moved = (f', which is now {node}' if node and os.path.realpath(node)
+                         != os.path.realpath(path) else '')
+                print(f'serial-agent: warning: {os.path.basename(path)} is a kernel name '
+                      f'that USB renumbering can move; name this console {stable}{moved}',
+                      file=sys.stderr)
+
+        own = [d for d in daemons if os.path.basename(d[0]) == os.path.basename(path)]
+        if own:
+            warn(own[0][1], own[0][2])
+            return own[0][0]
+        if ident and (not kernel or cmd == 'start'):
+            hit = _pick_daemon(path, [d for d in daemons if d[1] == ident])
+            if hit:
+                return hit
+        if not exists and need:
+            raise DeviceError(f'{path} does not exist and no daemon serves it'
+                              + (f'\n  running daemons: {_daemon_names(daemons)}'
+                                 if daemons else ''))
+        if need:
+            raise _no_daemon(path, ident, daemons)
+        warn(ident, path)
+        return path
+
+    m = RE_STABLE_NAME.match(arg)
+    if not m:
+        raise DeviceError(f'{arg}: not a device path, SERIAL:ifNN or board label')
+    name, ifnum = m['name'], (int(m['ifnum'], 16) if m['ifnum'] else None)
+    ttys = _usb_ttys()
+    known = {_ident_serial(i) for _, i in ttys + [(d, i) for d, i, _ in daemons]} - {''}
+    serials = [name] if name in known else _label_serials(name)
+    if not serials:
+        raise DeviceError(f'{arg}: unknown device: no attached adapter has serial {name} '
+                          f'and serial-boards.conf has no board labelled {name}')
+
+    def match(i):
+        mm = RE_IDENTITY.match(i or '')
+        return bool(mm and mm['serial'] in serials
+                    and (ifnum is None or int(mm['ifnum']) == ifnum))
+
+    found = [d for d in daemons if match(d[1])]
+    nodes = [(n, i) for n, i in ttys if match(i)]
+    if found:
+        if ifnum is None and len(found) > 1:
+            raise DeviceError(f'{arg} names {len(found)} consoles with daemons, add the '
+                              f'interface: {_daemon_names(found)}')
+        return _pick_daemon(arg, found)
+    if not nodes:
+        raise DeviceError(f'{arg}: no adapter with serial {"/".join(serials)}'
+                          f'{f" interface {ifnum:02x}" if ifnum is not None else ""} is attached')
+    if need:
+        what = _stable_name(nodes[0][1]) if len(nodes) == 1 else arg
+        raise _no_daemon(what or nodes[0][0], nodes[0][1], daemons, stable=what)
+    if len(nodes) > 1:
+        raise DeviceError(f'{arg} names {len(nodes)} interfaces, add one: '
+                          + ', '.join(_stable_name(i) for _, i in nodes))
+    return nodes[0][0]
+
+
 class AdapterGone(OSError):
     """The daemon's adapter is not attached; `state` is GONE or ID-CHANGED."""
 
@@ -1244,6 +1460,9 @@ class Daemon:
             # explain a timeout instead of just reporting "timed out".
             'port_held':       self._sock is not None or self._fd is not None,
             'breaks_sent':     self.breaks_sent,
+            # The unterminated last line, which a prompt usually is: stream.log
+            # and buf.log only get it once a newline follows.
+            'tail':            _strip_ansi(self._partial or '')[-200:],
         }
         # Write atomically (tmp + rename, same dir so the rename is atomic).
         # status.json is rewritten on every state change and every received
@@ -2495,39 +2714,81 @@ def cmd_read(args):
 
 
 # ── Boot capture + digest ────────────────────────────────────────────────────
-def _stream_size(device) -> int:
-    """Byte size of the live stream.log now — snap this BEFORE a reboot to mark
-    where the boot begins.  0 if there is no stream yet."""
-    sf = devdir(device) / 'stream.log'
+class StreamLost(Exception):
+    """The stream segment a mark points into has been rotated out."""
+
+
+def _stream_mark(device) -> tuple:
+    """(inode, size) of stream.log now. Take it BEFORE a reset to mark where the
+    boot begins. A rotation renames stream.log, so the inode finds the segment
+    again later. (0, 0) when there is no stream yet."""
     try:
-        return sf.stat().st_size if sf.exists() else 0
+        st = (devdir(device) / 'stream.log').stat()
+        return (st.st_ino, st.st_size)
     except OSError:
-        return 0
+        return (0, 0)
 
 
-def _read_stream_slice(device, start_offset: int) -> list:
-    """Lines written to stream.log from byte `start_offset` to EOF.
+def _stream_segments(dd: Path) -> list:
+    """[(path, inode)] of stream.log.N .. stream.log.1, stream.log: oldest first."""
+    rot = []
+    for p in dd.glob('stream.log.*'):
+        suf = p.name.rsplit('.', 1)[1]
+        if suf.isdigit():
+            rot.append((int(suf), p))
+    out = []
+    for p in [p for _, p in sorted(rot, reverse=True)] + [dd / 'stream.log']:
+        try:
+            out.append((p, p.stat().st_ino))
+        except OSError:
+            pass
+    return out
 
-    Handles the 8 MB rotation: if the file shrank below start_offset the boot
-    spanned a rotate, so fold in the previous segment (stream.log.1) too.  A boot
-    almost never exceeds one 8 MB segment, so this stays cheap in the common case.
+
+def _read_from_mark(device, mark: tuple) -> tuple:
+    """(bytes written to the stream since `mark`, the mark at their end).
+
+    Follows rotations: the marked segment is found by inode wherever it was
+    renamed to, and every newer segment follows it whole. Only complete lines
+    are returned. Raises StreamLost when the marked segment is gone.
     """
+    ino, off = mark
     dd = devdir(device)
-    sf = dd / 'stream.log'
-    if not sf.exists():
-        return []
-    try:
-        sz = sf.stat().st_size
-        with open(sf, 'rb') as f:
-            if sz >= start_offset:
-                f.seek(start_offset)
-                data = f.read()
-            else:
-                prev = dd / 'stream.log.1'          # rotated mid-boot
-                data = (prev.read_bytes() if prev.exists() else b'') + f.read()
-        return data.decode('utf-8', errors='replace').splitlines()
-    except OSError:
-        return []
+    for _ in range(5):
+        segs = _stream_segments(dd)
+        inos = [i for _, i in segs]
+        if ino == 0:
+            first = 0                                # no stream at the mark: all of it is new
+        elif ino in inos:
+            first = inos.index(ino)
+        else:
+            raise StreamLost(f'the stream segment marked at byte {off} has been rotated out '
+                             f'(the daemon keeps {STREAM_KEEP_SEGMENTS} rotated segments)')
+        data, end, ok = b'', (ino, off), True
+        for k, (p, i) in enumerate(segs[first:]):
+            try:
+                with open(p, 'rb') as f:
+                    if os.fstat(f.fileno()).st_ino != i:
+                        ok = False
+                        break
+                    start = off if (k == 0 and ino) else 0
+                    f.seek(start)
+                    chunk = f.read()
+            except OSError:
+                ok = False
+                break
+            data += chunk
+            end = (i, start + len(chunk))
+        if ok and [i for _, i in _stream_segments(dd)][-1:] == inos[-1:]:
+            cut = len(data) - (data.rfind(b'\n') + 1)
+            if cut and cut <= end[1]:
+                data, end = data[:-cut], (end[0], end[1] - cut)
+            return data, end
+    raise StreamLost('stream.log kept rotating while it was read')
+
+
+def _stream_lines(data: bytes) -> list:
+    return data.decode('utf-8', errors='replace').replace('\x00', '').splitlines()
 
 
 def _boot_digest(lines: list, tail: int = BOOT_DIGEST_TAIL, max_hits: int = 120):
@@ -2577,22 +2838,111 @@ def _boot_digest(lines: list, tail: int = BOOT_DIGEST_TAIL, max_hits: int = 120)
     return summary, digest
 
 
-def _boot_capture(device, baseline, timeout, digest_lines=BOOT_DIGEST_TAIL,
-                  capture_file=None, as_json=False, quiet=False, do_wait=True):
-    """Wait for the board to reach a prompt (or hang), then slice + digest the boot.
+# A line only a reset prints: the first loader, kernel or RTOS banner.
+RE_BOOT_BANNER = re.compile(r'U-Boot SPL \d|U-Boot \d{4}\.\d\d|Linux version \d|Booting Linux on'
+                            r'|\*\*\* Booting Zephyr OS|^\[\s*0\.000000\]')
+RE_EVENT = re.compile(r'^\[(\d\d):(\d\d):(\d\d)\.(\d+)\]\s+(\S+)\s+→\s+(\S+)')
+RE_LINE_CLOCK = re.compile(r'^\[(\d\d):(\d\d):(\d\d)\.(\d+)\] ')
+BOOT_POLL = 0.2
+PROMPT_STATES = ('LOGIN', 'PASSWORD', 'SHELL', 'UBOOT')
 
-    Waits for SHELL/LOGIN/UBOOT (up), FROZEN/PANIC (hung), or timeout; reads the
-    boot slice from byte `baseline`, writes the FULL boot to `capture_file`, and
-    prints a filtered digest.  Returns a dict (also the --json payload).  Pass
-    do_wait=False when the caller already waited for the board to settle.
+
+def _clock_secs(h, m, s, frac) -> float:
+    return int(h) * 3600 + int(m) * 60 + int(s) + float('0.' + frac)
+
+
+def _states_since(device, t0: float) -> list:
+    """States the daemon entered at or after host clock time `t0` (seconds into
+    the day, from a stream line), oldest first."""
+    try:
+        lines = (devdir(device) / 'events.log').read_text(errors='replace').splitlines()
+    except OSError:
+        return []
+    out = []
+    for l in lines:
+        m = RE_EVENT.match(l)
+        if m and (_clock_secs(*m.groups()[:4]) - t0) % 86400 < 43200:
+            out.append(m[6])
+    return out
+
+
+def _tail_prompt(tail: str) -> str:
+    """The prompt the daemon's unterminated last line shows, or ''.
+
+    A shell prompt counts only in user@host form: a bare trailing '#' is also
+    what a TFTP progress bar ends in.
     """
-    reached = (_wait_state(device, 'SHELL,LOGIN,UBOOT,FROZEN,PANIC',
-                           timeout, print_output=False) if do_wait else True)
-    sf = devdir(device) / 'status.json'
-    state = json.loads(sf.read_text()).get('state', '?') if sf.exists() else '?'
-    lines = _read_stream_slice(device, baseline)
-    summary, digest = _boot_digest(lines, tail=digest_lines)
+    t = _strip_ansi(tail or '')
+    if not t.strip() or RE_KERNEL_TS.match(t):
+        return ''
+    if RE_UBOOT.search(t):
+        return 'UBOOT'
+    if RE_LOGIN.search(t):
+        return 'LOGIN'
+    if RE_PASSWORD.search(t):
+        return 'PASSWORD'
+    return 'SHELL' if RE_SHELL2.search(t) else ''
 
+
+def _boot_wait(device, mark: tuple, timeout: float, until=None, banner=RE_BOOT_BANNER):
+    """Wait for a boot that starts after `mark` to reach a prompt or hang.
+
+    The boot starts at the first line after the mark that matches `banner`. It is
+    up when a later line, or the prompt the daemon holds unterminated, matches
+    `until`. With no `until`, it is up when the daemon records a prompt state after the
+    banner or holds a prompt as its last line. Returns (outcome, lines, info),
+    outcome one of up, frozen, timeout, nothing (no banner), lost.
+    """
+    deadline = time.monotonic() + timeout
+    lines, pos, info = [], mark, {}
+    bidx = t_banner = None
+    scanned = 0
+    prev_tail = None
+    while True:
+        try:
+            data, pos = _read_from_mark(device, pos)
+        except StreamLost as e:
+            return 'lost', lines, {**info, 'reason': str(e)}
+        if data:
+            lines += _stream_lines(data)
+        tail = _read_status(device).get('tail')
+        stable_tail = tail if (tail and not data and tail == prev_tail) else None
+        prev_tail = None if data else tail
+        for i in range(scanned, len(lines)):
+            body = _strip_ansi(RE_TIMESTAMP.sub('', lines[i]))
+            if bidx is None and banner.search(body):
+                bidx = i
+                m = RE_LINE_CLOCK.match(lines[i])
+                t_banner = _clock_secs(*m.groups()) if m else None
+                info['banner'] = body.strip()
+            if bidx is not None and until is not None and until.search(body):
+                return 'up', lines, {**info, 'prompt': body.strip()}
+        scanned = len(lines)
+        if bidx is not None:
+            for s in (_states_since(device, t_banner) if t_banner is not None else []):
+                if s in ('FROZEN', 'PANIC'):
+                    return 'frozen', lines, {**info, 'reason': f'the daemon recorded {s} after the banner'}
+                if s in PROMPT_STATES and until is None:
+                    return 'up', lines, {**info, 'prompt': s}
+            if stable_tail and (until.search(_strip_ansi(stable_tail)) if until is not None
+                                else _tail_prompt(stable_tail)):
+                return 'up', lines, {**info, 'prompt': _strip_ansi(stable_tail).strip()}
+        if not _daemon_running(device):
+            return 'lost', lines, {**info, 'reason': 'the daemon stopped during the capture'}
+        if time.monotonic() >= deadline:
+            if bidx is None:
+                return 'nothing', lines, {**info, 'reason': f'no boot banner in {timeout:g}s '
+                                          f'({len(lines)} lines after the mark)'}
+            return 'timeout', lines, {**info, 'reason': f'no prompt{" matching --until" if until else ""} '
+                                      f'within {timeout:g}s of the mark'}
+        time.sleep(BOOT_POLL)
+
+
+def _boot_report(device, lines, state, outcome, digest_lines=BOOT_DIGEST_TAIL,
+                 capture_file=None, as_json=False, quiet=False, info=None) -> dict:
+    """Write the full boot to `capture_file`, print the digest. Returns the --json payload."""
+    info = info or {}
+    summary, digest = _boot_digest(lines, tail=digest_lines)
     if capture_file is None:
         cap_dir = Path('/tmp/serial-connect-boot')
         try:
@@ -2605,9 +2955,8 @@ def _boot_capture(device, baseline, timeout, digest_lines=BOOT_DIGEST_TAIL,
     except OSError:
         capture_file = None
 
-    outcome = _boot_outcome(state, bool(reached), len(lines))
     result = {'device': device, 'outcome': outcome, 'state': state,
-              'reached': bool(reached), **summary,
+              'reached': outcome in ('up', 'frozen'), **summary, **info,
               'capture_file': str(capture_file) if capture_file else None}
     if as_json:
         result['digest'] = digest
@@ -2617,11 +2966,14 @@ def _boot_capture(device, baseline, timeout, digest_lines=BOOT_DIGEST_TAIL,
         banner = {'up':      '\033[32m✓ booted\033[0m',
                   'frozen':  '\033[31m✗ FROZEN — board hung mid-boot\033[0m',
                   'timeout': '\033[33m… TIMEOUT — no prompt reached\033[0m',
-                  'nothing': '\033[31m✗ NOTHING CAPTURED — the board never reset\033[0m'}[outcome]
+                  'nothing': '\033[31m✗ NOTHING CAPTURED — the board never reset\033[0m',
+                  'lost':    '\033[31m✗ LOST — the capture cannot be read\033[0m'}[outcome]
         bt = f", kernel {summary['boot_secs']:.1f}s" if summary['boot_secs'] else ''
         print(f"boot {device}: {banner}  (state={state}{bt}; {summary['fatal']} fatal / "
               f"{summary['errors']} err / {summary['warnings']} warn "
               f"in {summary['total_lines']} captured lines)")
+        if info.get('reason'):
+            print(f"  {info['reason']}")
         if summary['gap']:
             print('  \033[33m⚠ reconnect gap during capture — some output may be lost\033[0m')
         print('─' * 64)
@@ -2632,20 +2984,67 @@ def _boot_capture(device, baseline, timeout, digest_lines=BOOT_DIGEST_TAIL,
     return result
 
 
+def _boot_capture(device, mark, timeout, digest_lines=BOOT_DIGEST_TAIL,
+                  capture_file=None, as_json=False, quiet=False, do_wait=True):
+    """Wait for the board to reach a prompt (or hang), then slice + digest the boot.
+
+    Waits for SHELL/LOGIN/UBOOT (up), FROZEN/PANIC (hung), or timeout, reads the
+    boot from `mark` (_stream_mark), writes the FULL boot to `capture_file`, and
+    prints a filtered digest.  Returns a dict (also the --json payload).  Pass
+    do_wait=False when the caller already waited for the board to settle.
+    """
+    reached = (_wait_state(device, 'SHELL,LOGIN,UBOOT,FROZEN,PANIC',
+                           timeout, print_output=False) if do_wait else True)
+    state = _read_status(device).get('state', '?')
+    info = {}
+    try:
+        lines = _stream_lines(_read_from_mark(device, mark)[0])
+    except StreamLost as e:
+        lines, info = [], {'reason': str(e)}
+    outcome = 'lost' if info else _boot_outcome(state, bool(reached), len(lines))
+    return _boot_report(device, lines, state, outcome, digest_lines, capture_file,
+                        as_json, quiet, info)
+
+
 def cmd_boot(args):
-    """Capture a boot: mark the stream, wait for the board to come up (or hang),
-    print a filtered digest + write the full boot log to a file.
+    """Capture a boot: mark the stream, wait for a boot banner after the mark and
+    then a prompt (or a hang), print a filtered digest + write the full boot log.
 
     Does NOT send 'reboot' by default — trigger the reset however you like (power,
     relay, sysrq) and this captures it.  Use --reset-cmd to send a command first,
     or 'reboot --capture' for the send-reboot-then-capture flow with auto-login.
+    --arm prints a token for the stream position now and returns at once;
+    --since TOKEN later captures from that position, so the reset can happen
+    between the two calls. Exit 0 only for a boot that reached its prompt.
     """
     device = args.device
     if not _daemon_running(device):
         print(f'{device}: no daemon running — start one first (serial-agent start)',
               file=sys.stderr)
         sys.exit(2)
-    baseline = _stream_size(device)
+    if args.arm and (args.since is not None or args.reset_cmd):
+        print('boot: --arm cannot be combined with --since or --reset-cmd', file=sys.stderr)
+        sys.exit(2)
+    if args.arm:
+        token = '%d:%d' % _stream_mark(device)
+        _log_op(device, 'boot-arm', token=token)
+        print(json.dumps({'device': device, 'token': token}) if args.json else token)
+        sys.exit(0)
+    if args.since is not None:
+        m = re.fullmatch(r'(\d+):(\d+)', args.since.strip())
+        if not m:
+            print(f'boot: bad --since token {args.since!r}: pass the INODE:OFFSET that '
+                  f'boot --arm printed', file=sys.stderr)
+            sys.exit(2)
+        mark = (int(m[1]), int(m[2]))
+    else:
+        mark = _stream_mark(device)
+    try:
+        until = re.compile(args.until) if args.until else None
+        banner = re.compile(args.banner) if args.banner else RE_BOOT_BANNER
+    except re.error as e:
+        print(f'boot: bad regex: {e}', file=sys.stderr)
+        sys.exit(2)
     if args.reset_cmd:
         _maybe_auto_login(argparse.Namespace(
             device=device, user=getattr(args, 'user', None),
@@ -2673,13 +3072,14 @@ def cmd_boot(args):
         if not sent:
             print(f'daemon not accepting input for {device}', file=sys.stderr)
             sys.exit(1)
-    elif not args.quiet and not args.json:
+    elif args.since is None and not args.quiet and not args.json:
         print(f'Waiting for {device} to boot (trigger the reset now)…', file=sys.stderr)
-    result = _boot_capture(device, baseline, args.timeout,
-                           digest_lines=args.digest_lines,
-                           capture_file=args.capture_file,
-                           as_json=args.json, quiet=args.quiet)
-    sys.exit(0 if result['outcome'] == 'up' else 1)
+    outcome, lines, info = _boot_wait(device, mark, args.timeout, until, banner)
+    if args.since is not None:
+        info['since'] = args.since.strip()
+    _boot_report(device, lines, _read_status(device).get('state', '?'), outcome,
+                 args.digest_lines, args.capture_file, args.json, args.quiet, info)
+    sys.exit(0 if outcome == 'up' else 1)
 
 
 def _needs_login(st: dict, explicit: bool = False) -> bool:
@@ -4058,7 +4458,7 @@ def cmd_reboot(args):
     _log_op(device, 'reboot', cmd=args.cmd, state=_stj.get('state', ''))
 
     # Mark where the boot begins in stream.log so --capture can slice+digest it.
-    _cap_baseline = _stream_size(device) if getattr(args, 'capture', False) else 0
+    _cap_baseline = _stream_mark(device) if getattr(args, 'capture', False) else (0, 0)
 
     # Record wall time before sending reboot.  After the board comes back we
     # verify the shell prompt timestamp is NEWER than this — if it's older the
@@ -5823,12 +6223,16 @@ def main():
         prog='serial-agent',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description='Serial console daemon and CLI for automation agents\n'
+                    'DEVICE: SERIAL:ifNN, LABEL:ifNN or /dev/serial/by-id/... '
+                    '(a ttyUSBn name still works, with a warning)\n'
                     'Run with any subcommand -h for details.')
     sub = p.add_subparsers(dest='cmd', required=True)
 
     def dev(sp, required=True):
         sp.add_argument('device', **(dict() if required else dict(nargs='?', default=None)),
-                        help='/dev/ttyUSBx or just the number e.g. 1')
+                        help='SERIAL:ifNN (adapter serial and interface), a board LABEL:ifNN '
+                             'from serial-boards.conf, or a path such as /dev/serial/by-id/... '
+                             '(a ttyUSBn name or bare number also works, but USB renumbering moves it)')
 
     # ── Daemon lifecycle ───────────────────────────────────────────────────────
     sp = sub.add_parser('start'); dev(sp); sp.set_defaults(func=cmd_start)
@@ -6000,9 +6404,23 @@ def main():
                     help=f'Boot-tail lines always kept in the digest (default {BOOT_DIGEST_TAIL})')
 
     sp = sub.add_parser('boot',
-        help='Capture an externally-triggered boot: wait for prompt/hang, print a '
-             'digest + write the full boot log. Does NOT send reboot (use --reset-cmd).')
+        help='Capture an externally-triggered boot: wait for a boot banner after the call, '
+             'then a prompt or a hang, print a digest + write the full boot log. '
+             '--arm prints a stream token before the reset, --since TOKEN captures from it. '
+             'Does NOT send reboot (use --reset-cmd). Exit 0 only when the boot reached its prompt.')
     dev(sp); sp.set_defaults(func=cmd_boot)
+    sp.add_argument('--arm',            action='store_true',
+                    help='Print a token for the stream position now and return at once. '
+                         'Take it before the reset, capture later with --since TOKEN.')
+    sp.add_argument('--since',          metavar='TOKEN', default=None,
+                    help='Capture the boot that starts after the position --arm printed, '
+                         'across stream.log rotations')
+    sp.add_argument('--until',          metavar='REGEX', default=None,
+                    help='Boot is up when a line after the banner, or the prompt the console '
+                         'holds, matches REGEX (default: any login, shell or U-Boot prompt)')
+    sp.add_argument('--banner',         metavar='REGEX', default=None,
+                    help='Line that starts a boot (default: U-Boot SPL, U-Boot, Linux '
+                         'version, Booting Linux, Booting Zephyr OS, [    0.000000])')
     sp.add_argument('--reset-cmd',      metavar='CMD', default=None,
                     help='Send CMD first to trigger the boot (e.g. reboot); default: wait for external reset')
     sp.add_argument('--no-login',       action='store_true',
@@ -6101,13 +6519,12 @@ def main():
     sp.add_argument('--json', action='store_true', help='Raw JSON output')
 
     args = p.parse_args()
-    if hasattr(args, 'device') and args.device:
-        if re.match(r'^\d+$', args.device):
-            args.device = f'/dev/ttyUSB{args.device}'
-        elif re.match(r'^tty\w+$', args.device):
-            args.device = f'/dev/{args.device}'
-        elif re.match(r'^(USB|ACM|S|AMA|GS)\d+$', args.device):
-            args.device = f'/dev/tty{args.device}'
+    if getattr(args, 'device', None) and not getattr(args, 'all', False):
+        try:
+            args.device = _resolve_device(args.device, args.cmd)
+        except DeviceError as e:
+            print(f'serial-agent {args.cmd}: {e}', file=sys.stderr)
+            sys.exit(2)
     _max_t = int(os.environ.get('SERIAL_AGENT_MAX_TIMEOUT', '0') or '0')
     if _max_t > 0 and hasattr(args, 'timeout'):
         args.timeout = min(args.timeout, float(_max_t))

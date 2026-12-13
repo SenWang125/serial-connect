@@ -27,6 +27,7 @@ The installer asks whether to install for the current user or system-wide:
 ./install.sh --local                 # current user only (default)
 sudo ./install.sh --global           # all users, system-wide
 ./install.sh --upgrade               # re-install silently, keep existing choices
+./install.sh --upgrade --no-restart  # same, and leave running daemons alone
 ./install.sh --term tio              # set default terminal non-interactively
 ```
 
@@ -218,7 +219,14 @@ serial-agent health /dev/ttyUSB1                        # memory, load, kernel i
 serial-agent ctrl /dev/ttyUSB1                          # type Ctrl-C (or: ctrl DEV d, z, ...)
 serial-agent break /dev/ttyUSB1 --sysrq t               # serial BREAK, then a magic SysRq key
 serial-agent list                                       # show running daemons
+T=$(serial-agent boot 46241800161:if01 --arm)           # mark the stream before a reset
+serial-agent boot 46241800161:if01 --since "$T" --timeout 120   # the boot after the mark, exit 0 only if it reached a prompt
 ```
+
+Name a console by adapter serial and interface (`46241800161:if01`), by a board
+label (`AM62D-EVM:if01`) or by its `/dev/serial/by-id/...` link. ttyUSBn numbers
+move when USB renumbers. They still work, with a warning naming the stable form.
+Commands that need a daemon exit 2 when none serves the name.
 
 Run `serial-agent --help` for the full command list.
 

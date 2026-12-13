@@ -88,7 +88,12 @@ board label config                  USB serial# → board label (+optional baud)
     daemon.pid                      Running daemon PID
     daemon.log                      Daemon stderr/stdout
     buf.log                         Ring buffer (last 500 lines, timestamped)
-    status.json                     Current state machine snapshot
+    status.json                     Current state machine snapshot. `tail` is the
+                                    unterminated last line (a prompt waits there)
+    stream.log                      Append-only timestamped copy of every line,
+                                    rotated at 8 MB to stream.log.1..4. `boot --arm`
+                                    tokens are INODE:OFFSET into it. A rename keeps
+                                    the inode, so a token survives rotation
     events.log                      State transitions (capped 200 lines)
     ops.log                         Per-op JSON records (capped 500 lines):
                                     ts, op, pid + op fields (cmd, timeout,
@@ -153,6 +158,14 @@ am62dxx-evm   → rootfs hostname (changes with OS image update)
 46241800161   → USB adapter serial# (permanent, soldered into chip)  ← USE THIS
 AM62D2-EVM    → user label in serial-boards.conf (maps serial# → name)
 ```
+
+**Naming a console on the command line:** `SERIAL:ifNN`, `LABEL:ifNN`, a
+`/dev/serial/by-id` link, or a bare serial/label when one of its interfaces has a
+daemon. The resolver (`_resolve_device`) matches the name against the adapter
+identity each daemon recorded (`status.json` `identity`, `adapter.id`), so a
+daemon that followed its adapter to another ttyUSBn is still found. ttyUSBn names
+keep working with a warning. Commands that need a daemon exit 2 when none serves
+the name, and refuse when two daemons serve one adapter.
 
 **Discovery flow (agents):**
 ```

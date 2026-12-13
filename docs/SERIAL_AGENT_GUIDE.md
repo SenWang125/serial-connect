@@ -34,6 +34,32 @@ DEV=$(serial-agent discover --board "$BOARD" --live \
 [[ -z "$DEV" ]] && { echo "Board '$BOARD' not found"; exit 1; }
 ```
 
+### Naming a console: adapter serial and interface, never ttyUSBn
+
+A ttyUSBn number is handed out at USB enumeration and moves when the bus
+renumbers. Every command that takes a device also accepts a name that does not:
+
+```bash
+serial-agent send 46241800161:if01 'uname -r'          # adapter serial : interface (hex, as in by-id)
+serial-agent send AM62D-EVM:if01 'uname -r'            # board label from serial-boards.conf
+serial-agent send /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_46241800161-if01-port0 'uname -r'
+serial-agent send 46241800161 'uname -r'               # bare serial/label: the one interface with a daemon
+```
+
+The name is matched against the adapter identity each daemon recorded at start,
+so it finds the daemon even after the adapter moved to another ttyUSBn.
+`serial-agent start 46241800161:if01` opens whatever node the interface has now
+(or reports the daemon already serving it). A bare `ttyUSBn` or number still
+works and prints a warning on stderr naming the stable form.
+
+Every command that needs a daemon (`send`, `watch`, `read`, `wait-state`,
+`wait-alive`, `alive`, `boot`, `reboot`, `run`, `upload`, `tail`, `expect`,
+`wait`, `login`, `health`, `ctrl`, `break`, `setbaud`) exits **2** with a
+message naming the daemons that do run on that adapter when none serves the
+name, the name does not exist, or two daemons serve the same adapter. A dead
+daemon's leftover `status.json` and stream no longer answer `read`,
+`wait-state` or `alive`.
+
 ### Python
 ```python
 import subprocess, json, os, sys
@@ -448,6 +474,8 @@ serial-agent path "$DEV"                                # print the device's sta
 serial-agent wait-alive "$DEV" --timeout 60             # block until SHELL, LOGIN or PASSWORD
 serial-agent tail "$DEV" --no-timestamps --timeout 30   # last 20 buf.log lines, then follow
 serial-agent boot "$DEV" --capture-file /tmp/boot.log --json
+T=$(serial-agent boot "$DEV" --arm)                     # before the reset: stream position token
+serial-agent boot "$DEV" --since "$T" --timeout 120     # after it: the boot from that position
 serial-agent ops "$DEV" --lines 50 --json               # per-op history
 serial-agent attach "$DEV"                              # exec serial-connect on this device (human terminal)
 serial-agent clean "$DEV"                               # delete state dir (refuses while a daemon runs)
@@ -457,10 +485,23 @@ serial-agent clean "$DEV"                               # delete state dir (refu
   `--timeout SECS` expires (0 = no limit), or Ctrl-C. **No line-count flag** — `--lines`
   and `-n` are both rejected; use `read --lines N` for a fixed backlog.
 - `boot` needs a running daemon (exit 2 without one) and does NOT send `reboot`: trigger the
-  reset yourself (power, relay, sysrq) or pass `--reset-cmd reboot`. Waits for SHELL/LOGIN/UBOOT
-  (`up`, exit 0), FROZEN/PANIC (`frozen`) or timeout (both exit 1); writes the full boot slice to
-  `--capture-file` (default `/tmp/serial-connect-boot/ttyUSBx.boot.log`) and prints a digest
-  (`--digest-lines`, default 30).
+  reset yourself (power, relay, sysrq) or pass `--reset-cmd reboot`. It marks the stream when
+  called and captures only what follows: a boot starts at a banner line (U-Boot SPL, U-Boot,
+  Linux version, Booting Linux, Booting Zephyr OS, `[    0.000000]`, or `--banner REGEX`)
+  and is `up` (exit 0) when, after the banner, the daemon records a LOGIN/PASSWORD/SHELL/UBOOT
+  state or holds such a prompt as its unterminated last line, or a line or that prompt matches
+  `--until REGEX`. A console already at LOGIN does not count. Every other outcome exits 1:
+  `nothing` (no banner before `--timeout`), `timeout` (banner, no prompt), `frozen`
+  (FROZEN/PANIC after the banner), `lost` (the daemon stopped, or the marked stream segment
+  rotated out). Writes the full boot slice to `--capture-file` (default
+  `/tmp/serial-connect-boot/<dev>.boot.log`) and prints a digest (`--digest-lines`, default 30).
+- `boot --arm` prints a token (`INODE:OFFSET` of stream.log) and returns at once. Take it
+  before the reset, from the same script that triggers it. `boot --since TOKEN` later
+  captures from that position (the timeout counts from the `--since` call). The inode finds
+  the segment again after stream.log rotates, and a token whose segment has aged out of
+  the kept rotations exits 1 (`lost`). `--until 'login:'` sees the prompt only with a daemon
+  started from this version or later, because older daemons do not publish the unterminated
+  line. The default prompt check works with both.
 - `ops` prints `ops.log` — one JSON record per operation (`alive`, `boot`, `send`, `watch`,
   `connect`, `reboot`) with `cmd`, `timeout`, `elapsed_ms`, `state`, `exit_code`, `timed_out`.
   This is the post-mortem for "did that command actually run?".
