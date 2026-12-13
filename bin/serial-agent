@@ -345,6 +345,8 @@ RE_SHELL    = re.compile(r'[\$#>]\s*$')
 # report state SHELL and store the whole line as prompt_text.
 RE_KERNEL_TS = re.compile(r'^\[\s*\d+\.\d+\]')
 RE_SHELL2   = re.compile(r'\w[\w.\-]*@[\w.\-]+[:#~/][^\n]*[\$#>]\s*$')
+# A prompt without user@host: one sigil and a space, not a run of sigils ("## ").
+RE_SHELL_BARE = re.compile(r'(?:^|[^\$#>])[\$#>]\s+$')
 RE_LOGIN    = re.compile(r'(login|Username)\s*:\s*$', re.I)
 RE_PASSWORD = re.compile(r'(Password|passwd)\s*:\s*$', re.I)
 # agetty --autologin prints the name it is logging in as. The console is about
@@ -1226,7 +1228,7 @@ class Daemon:
 
         BOOTING is checked on the tail of the text (last 300 chars) to handle
         boards that print a shell prompt at the login screen while the kernel
-        log is still flowing — LOGIN and SHELL checks see the last line, while
+        log is still flowing — prompt checks see the unterminated tail, while
         BOOTING looks at the recent tail.
 
         State changes are written to events.log and status.json. Events are
@@ -1235,9 +1237,10 @@ class Daemon:
         t = now()
         # Strip ANSI codes before pattern matching (handles colored prompts)
         clean = _strip_ansi(text)
-        lines = [l for l in clean.replace('\r', '').split('\n')
-                 if l.strip() and not RE_SELF_ANNOT.match(l.strip())]
-        last = lines[-1] if lines else ''
+        # A prompt is the unterminated tail: a line with its newline is output.
+        tail = clean.split('\n')[-1].replace('\r', '')
+        if RE_SELF_ANNOT.match(tail.strip()) or RE_KERNEL_TS.match(tail):
+            tail = ''
 
         # Learned before the state chain: an autologin banner is a full line and
         # is followed within a second or two by either a shell or a password
@@ -1253,21 +1256,20 @@ class Daemon:
         prev = self.state
         if RE_PANIC.search(clean[-500:]):
             self.state = 'PANIC'             # kernel panic / oops — board needs reboot
-        elif RE_UBOOT.search(last) and not RE_KERNEL_TS.match(last):
+        elif RE_UBOOT.search(tail):
             self.state = 'UBOOT'             # U-Boot interactive prompt
             self.t_prompt = t
             self.prompt_seq += 1
-            self.prompt_text = last.strip()
-        elif RE_LOGIN.search(last):
+            self.prompt_text = tail.strip()
+        elif RE_LOGIN.search(tail):
             self.state = 'LOGIN'
-        elif RE_PASSWORD.search(last):
+        elif RE_PASSWORD.search(tail):
             self.state = 'PASSWORD'
-        elif not RE_KERNEL_TS.match(last) and (
-                RE_SHELL2.search(last) or (RE_SHELL.search(last) and len(last) >= 2)):
+        elif RE_SHELL2.search(tail) or RE_SHELL_BARE.search(tail):
             self.state = 'SHELL'
             self.t_prompt = t
             self.prompt_seq += 1
-            self.prompt_text = last.strip()
+            self.prompt_text = tail.strip()
             _pu = RE_PROMPT_USER.search(self.prompt_text)
             if _pu:
                 self.console_user = _pu.group(1)
