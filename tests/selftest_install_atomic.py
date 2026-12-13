@@ -10,6 +10,7 @@ serial-agent-fake as the running daemon. Exits 0 on GREEN, 1 on RED.
 """
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+from fake_daemon import spawn_fake
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -34,7 +35,7 @@ lbin.mkdir(parents=True)
 (lbin / 'serial-agent').symlink_to(inst / 'serial-agent')
 link_ino = (lbin / 'serial-agent').lstat().st_ino
 
-fake = subprocess.Popen(['bash', '-c', 'exec -a serial-agent-fake sleep 600'])
+fake = spawn_fake()
 dev = TD / 'ttyFAKE'
 dev.write_text('')
 sd = home / 'var' / 'serial-agent' / 'ttyFAKE'

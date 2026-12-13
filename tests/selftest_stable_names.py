@@ -14,6 +14,7 @@ daemon, so no port is opened. Exits 0 on GREEN, 1 on RED.
 import contextlib, io, json, os, shutil, subprocess, sys, tempfile
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from fake_daemon import spawn_fake
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT = next(p for p in (os.path.join(HERE, 'serial-agent'),
@@ -81,7 +82,7 @@ def daemon_dir(key, ident_s, node, alive=True, state='QUIET', quiet_from='LOGIN'
     d = BASE / key
     d.mkdir(parents=True, exist_ok=True)
     if alive:
-        p = subprocess.Popen(['bash', '-c', 'exec -a serial-agent-fake sleep 600'])
+        p = spawn_fake()
         procs.append(p)
         pid = p.pid
     else:

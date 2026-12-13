@@ -15,6 +15,7 @@ and the real daemon on a socat pty pair end to end. Exits 0 on GREEN, 1 on RED.
 import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from fake_daemon import spawn_fake
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT = next(p for p in (os.path.join(HERE, 'serial-agent'),
@@ -56,7 +57,7 @@ class Fake:
         Path(self.dev).write_text('')
         self.d = BASE / name
         self.d.mkdir(parents=True)
-        p = subprocess.Popen(['bash', '-c', 'exec -a serial-agent-fake sleep 600'])
+        p = spawn_fake()
         procs.append(p)
         self.pid = p.pid
         (self.d / 'daemon.pid').write_text(f'{p.pid}\n')
@@ -125,6 +126,15 @@ def run(*argv):
     return rc, out.getvalue(), err.getvalue()
 
 
+def arm(f):
+    """boot --arm on `f`; a missing token fails the run with the reason."""
+    rc, tok, err = run('boot', f.dev, '--arm')
+    tok = tok.strip()
+    check(rc == 0 and re.fullmatch(r'\d+:\d+', tok), f'boot --arm on {Path(f.dev).name} prints a token',
+          f'rc={rc} out={tok!r} err={err.strip()[:200]!r}')
+    return tok
+
+
 def later(delay, fn):
     t = threading.Timer(delay, fn)
     t.start()
@@ -172,10 +182,7 @@ try:
     # ── Arm, then read ───────────────────────────────────────────────────────
     print('  arm before the reset, read after it')
     f = fresh()
-    rc, tok, err = run('boot', f.dev, '--arm')
-    tok = tok.strip()
-    check(rc == 0 and re.fullmatch(r'\d+:\d+', tok or ''), 'boot --arm prints a token',
-          f'rc={rc} out={tok!r} err={err.strip()[:160]!r}')
+    tok = arm(f)
     f.lines('pre-reset shell noise')
     f.boot('event')
     time.sleep(0.2)
@@ -194,7 +201,7 @@ try:
 
     print('  arm, then --since waits for a boot that has not happened yet')
     f = fresh()
-    rc, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     t = later(0.6, lambda: f.boot('event'))
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--timeout', '5',
                        '--capture-file', capfile('arm-wait'))
@@ -205,7 +212,7 @@ try:
     # ── Rotation between arm and read ────────────────────────────────────────
     print('  stream.log rotates between arm and read')
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('U-Boot SPL 2025.01-NEW (Dec 13 2026)', 'ROT-PART-1')
     f.rotate()
     f.lines('ROT-PART-2', '[    0.000000] Linux version 6.18.63-NEW')
@@ -220,7 +227,7 @@ try:
           f'cap starts {cap[:80]!r}')
 
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('U-Boot SPL 2025.01-NEW (Dec 13 2026)', 'ROT-A')
     f.rotate(); f.lines('ROT-B'); f.rotate()
     f.lines('[    0.000000] Linux version 6.18.63-NEW', 'ROT-C')
@@ -235,7 +242,7 @@ try:
     check(cap.find('ROT-A') < cap.find('ROT-B') < cap.find('ROT-C'), 'two rotations: in order')
 
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('U-Boot SPL 2025.01-NEW (Dec 13 2026)')
     f.rotate()
     (f.d / 'stream.log.1').unlink()            # the marked segment aged out
@@ -248,7 +255,7 @@ try:
     # ── Captures that must not pass ──────────────────────────────────────────
     print('  no boot banner before the timeout')
     f = fresh(state='QUIET', quiet_from='LOGIN')
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('some shell output', 'more output')
     f.event('QUIET', 'LOGIN')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--timeout', '1.5', '--json')
@@ -268,7 +275,7 @@ try:
 
     print('  banner, then no prompt')
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('U-Boot SPL 2025.01-NEW (Dec 13 2026)', 'Starting kernel ...')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--timeout', '1.5', '--json')
     try:
@@ -280,7 +287,7 @@ try:
 
     print('  banner, then the board hangs (FROZEN)')
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('U-Boot SPL 2025.01-NEW (Dec 13 2026)', '[    1.000000] Linux version 6.18.63-NEW')
     f.event('LOGIN', 'BOOTING'); f.event('BOOTING', 'FROZEN')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--timeout', '3', '--json')
@@ -293,20 +300,20 @@ try:
 
     print('  --until a line after the banner')
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('U-Boot SPL 2025.01-NEW (Dec 13 2026)', '[    1.000000] Linux version 6.18.63-NEW',
             'Arago 2026.04 am62dxx-evm ttyS2')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--until', r'ttyS\d+\s*$',
                        '--timeout', '3')
     check(rc == 0, '--until matched: exit 0', f'rc={rc} err={err.strip()[:160]!r}')
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.lines('Arago 2026.04 am62dxx-evm ttyS2')          # before any banner
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--until', r'ttyS\d+\s*$',
                        '--timeout', '1.5')
     check(rc != 0, '--until before any banner does not count', f'rc={rc}')
     f = fresh()
-    _, tok, _ = run('boot', f.dev, '--arm')
+    tok = arm(f)
     f.boot('tail')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--until', 'login:', '--timeout', '3')
     check(rc == 0, "--until 'login:' matches the prompt the daemon holds unterminated",
@@ -370,13 +377,17 @@ try:
     cap = captured('e2e')
     check(r.returncode == 0 and 'U-Boot SPL 2025.01-E2E' in cap and 'Linux version 6.18.63-E2E' in cap,
           "--since --until 'login:' on the real daemon", f'rc={r.returncode} out={r.stdout.strip()[-200:]!r} err={r.stderr.strip()[:200]!r}')
-    t = later(0.6, reset_board)
-    r = subprocess.run([AGENT, 'boot', str(dev), '--timeout', '8', '--capture-file', capfile('e2e2')],
-                       env=env, capture_output=True, text=True, timeout=30)
-    t.join()
-    check(r.returncode == 0 and 'U-Boot SPL 2025.01-E2E' in captured('e2e2'),
+    # Reset once boot has taken its mark, which it announces on stderr.
+    bp = subprocess.Popen([AGENT, 'boot', str(dev), '--timeout', '8', '--capture-file',
+                           capfile('e2e2')], env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
+    first = bp.stderr.readline()
+    if 'trigger the reset' in first:
+        reset_board()
+    out2, err2 = bp.communicate(timeout=30)
+    check(bp.returncode == 0 and 'U-Boot SPL 2025.01-E2E' in captured('e2e2'),
           'plain boot at LOGIN on the real daemon waits for the reset',
-          f'rc={r.returncode} err={r.stderr.strip()[:200]!r}')
+          f'rc={bp.returncode} err={(first + err2).strip()[:200]!r}')
     subprocess.run([AGENT, 'stop', str(dev)], env=env, capture_output=True, timeout=20)
     os.close(bfd)
 finally:
