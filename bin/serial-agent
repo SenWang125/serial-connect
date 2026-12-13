@@ -2940,8 +2940,10 @@ def _boot_wait(device, mark: tuple, timeout: float, until=None, banner=RE_BOOT_B
     up when a later line, or the prompt the daemon holds unterminated, matches
     `until`. With no `until`, it is up when a login, shell or U-Boot prompt shows
     after the last banner, as a line or as the daemon's unterminated tail, and the
-    daemon no longer reads BOOTING. A login prompt followed only by kernel lines
-    also counts while the daemon reads BOOTING. Each new banner discards the
+    daemon no longer reads BOOTING (QUIET reads as the state it went quiet from).
+    A login prompt followed only by kernel lines also counts while the daemon
+    reads BOOTING. A daemon without the tail field is taken at its prompt state
+    when it entered it after the last banner. Each new banner discards the
     prompts before it. Returns (outcome, lines, info), outcome one of up, frozen,
     timeout, nothing (no banner), lost.
     """
@@ -3001,6 +3003,15 @@ def _boot_wait(device, mark: tuple, timeout: float, until=None, banner=RE_BOOT_B
                         RE_KERNEL_TS.match(_strip_ansi(RE_TIMESTAMP.sub('', l)).strip())
                         for l in lines[prompt_at[0] + 1:]):
                     return 'up', lines, {**info, 'prompt': prompt_at[2]}
+                # A daemon without the tail field shows the prompt only as its
+                # state. Take it if entered after the last banner and, for a
+                # shell or U-Boot, if the text it took as the prompt has that shape.
+                if 'tail' not in st and t_last is not None \
+                        and cst in _states_since(device, t_last):
+                    _pt = _strip_ansi(st.get('prompt_text') or '')
+                    if cst in ('LOGIN', 'PASSWORD') or (cst == 'SHELL' and RE_SHELL2.search(_pt)) \
+                            or (cst == 'UBOOT' and RE_UBOOT.search(_pt)):
+                        return 'up', lines, {**info, 'prompt': _pt or cst}
         if not _daemon_running(device):
             return 'lost', lines, {**info, 'reason': 'the daemon stopped during the capture'}
         if time.monotonic() >= deadline:
