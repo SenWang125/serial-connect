@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Red/green selftest: login and send --login wake a console that went QUIET
-without a prompt state.
+without a prompt state, a plain send there is refused, and login returns as
+soon as the board answers the user name.
 
 A getty prompt followed by a kernel line leaves the daemon in BOOTING, and after
 the silence timeout in QUIET with quiet_from BOOTING. login refused it ("need
@@ -23,6 +24,8 @@ env.pop('SERIAL_NO_LOGIN', None)
 LOGIN = b'\r\nam62dxx-evm login: '
 PRINTK = b'\r\n[   12.345678] remoteproc remoteproc0: powering up 7e000000.c7x\r\n'
 PROMPT = b'root@am62dxx-evm:~# '
+# The fake board answers at once, so a login is bounded by the agent's own waits.
+LOGIN_MAX_S = 4.0
 results, procs = [], []
 
 
@@ -112,9 +115,24 @@ try:
         s = status()
         return s.get('state') == 'QUIET' and s.get('quiet_from') not in ('LOGIN', 'PASSWORD', 'SHELL')
 
+    def refuse_case(what):
+        for cmd in ('echo hi', 'dmesg'):
+            n0 = len(board.lines)
+            r = agent('send', str(dev), cmd, '--timeout', '3')
+            time.sleep(0.3)
+            got = board.lines[n0:]
+            check(r.returncode == 1 and 'console is at a login prompt, use --login' in r.stderr
+                  and not got, f'plain send {cmd!r} at {what} is refused, nothing typed',
+                  f'rc={r.returncode} err={r.stderr.strip()[-160:]!r} board={got}')
+
     def login_case(what):
         n0 = len(board.lines)
+        t0 = time.time()
         r = agent('login', str(dev), '--user', 'root')
+        took = time.time() - t0
+        print(f'  login from {what} took {took:.1f}s')
+        check(took < LOGIN_MAX_S, f'login from {what} returns within {LOGIN_MAX_S}s',
+              f'took {took:.1f}s')
         got = board.lines[n0:]
         check(r.returncode == 0 and status().get('state') == 'SHELL',
               f'login from {what} reaches a shell',
@@ -127,12 +145,14 @@ try:
     check(wait_for(lambda: status().get('state') == 'FROZEN', 8),
           'fresh daemon at login: then a kernel line reads FROZEN',
           f'status={ {k: status().get(k) for k in ("state", "quiet_from")} }')
+    refuse_case('FROZEN')
     login_case('FROZEN')
 
     # Once a prompt has been seen, the same silence is QUIET.
     board.at_login()
     check(wait_for(quiet_without_prompt, 8), 'console at login: reads QUIET from a non-prompt state',
           f'status={ {k: status().get(k) for k in ("state", "quiet_from")} }')
+    refuse_case('QUIET')
     login_case('QUIET')
 
     board.at_login()
@@ -154,7 +174,12 @@ try:
     os.write(board.fd, LOGIN)
     check(wait_for(lambda: 'LOGIN' in (status().get('state'), status().get('quiet_from')), 5),
           'console reads LOGIN', f'status={status()}')
+    t0 = time.time()
     r = agent('login', str(dev), '--user', 'root')
+    took = time.time() - t0
+    print(f'  login at a plain login prompt took {took:.1f}s')
+    check(took < LOGIN_MAX_S, f'login at a plain login prompt returns within {LOGIN_MAX_S}s',
+          f'took {took:.1f}s')
     check(r.returncode == 0 and 'did not echo' not in r.stderr,
           'login at a plain login prompt sends the user name without an echo failure',
           f'rc={r.returncode} err={r.stderr.strip()[-200:]!r}')

@@ -5,8 +5,8 @@
    `login` refused with "Unexpected state: BOOTING" for 20 minutes while getty
    sat at `BeagleBone login: [   80.557325] cc33xx: ERROR ...` (2026-09-24).
 2. A shell command sent while auto-login was backing off was typed into getty
-   anyway, adding another failed login (2026-09-22). It is now refused unless
-   --no-login asks for raw input.
+   anyway, adding another failed login (2026-09-22). Any plain send at a login
+   prompt is now refused unless --no-login asks for raw input.
 No hardware required. Exit 0 = GREEN.
 """
 import argparse, contextlib, io, json, os, sys, tempfile
@@ -110,9 +110,9 @@ def send(cmd, no_login=False):
 rc, data, err = send('echo WAKE')
 check('shell text at LOGIN is refused', rc not in (0, None) and b'echo WAKE' not in data,
       f'rc={rc} data={data!r} {err!r}')
-rc, data, err = send('root')
-check('a bare word at LOGIN is still sent (it is the login flow)', b'root' in data,
-      f'rc={rc} data={data!r}')
+rc, data, err = send('dmesg')
+check('a bare word at LOGIN is refused too (getty takes it as a user name)',
+      rc == 1 and b'dmesg' not in data and 'use --login' in err, f'rc={rc} data={data!r} {err!r}')
 os.environ['SERIAL_NO_LOGIN'] = '1'
 rc, data, err = send('echo WAKE')
 del os.environ['SERIAL_NO_LOGIN']

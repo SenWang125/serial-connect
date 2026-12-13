@@ -3553,6 +3553,8 @@ def cmd_send(args):
                  logged in first, because `login` would otherwise swallow the
                  command as a username and the failure looks like the board
                  dropping input rather than a login prompt.
+                 A console still at a login prompt after that is refused, not
+                 typed into: --login logs in from any login prompt state.
 
     Exit code: 0 = completed (pattern matched), 1 = timed out or failed.
     """
@@ -3623,6 +3625,20 @@ def cmd_send(args):
         sys.exit(0 if not result.get('timed_out') else 1)
     else:
         sys.exit(0 if not result.get('timed_out') else 1)
+
+
+def _at_login_prompt(device, st: dict) -> bool:
+    """True if input sent now would be read by getty as a user name or password.
+
+    Covers a login prompt with kernel lines after it, which reads as BOOTING and
+    then as QUIET or FROZEN once the console is silent.
+    """
+    cst, qf = st.get('state', ''), st.get('quiet_from')
+    if cst in ('LOGIN', 'PASSWORD') or (cst == 'QUIET' and qf in ('LOGIN', 'PASSWORD')):
+        return True
+    if cst in ('BOOTING', 'FROZEN') or (cst == 'QUIET' and qf not in LIVE_CONSOLE_STATES):
+        return bool(RE_LOGIN.search(st.get('tail') or '')) or _login_behind_printk(device)
+    return False
 
 
 def _shell_text_at_login(st: dict, cmd: str) -> bool:
@@ -3703,13 +3719,11 @@ def _send_impl(args):
             print(f"{args.device}: console is in U-Boot — input interrupts "
                   f"autoboot / runs as a U-Boot command, not a shell command. "
                   f"Send 'boot' to resume Linux.", file=sys.stderr)
-        elif getattr(args, 'refuse_at_login', False) and _shell_text_at_login(_stj, cmd) \
+        elif getattr(args, 'refuse_at_login', False) and _at_login_prompt(args.device, _stj) \
                 and not _human_session_active(args.device):
-            _at = _cst if _cst != 'QUIET' else _stj.get('quiet_from')
-            print(f"{args.device}: console is at a {_at} prompt and is not logged "
-                  f"in — refusing to type a shell command into it. Log in first "
-                  f"(serial-agent login {args.device} --user "
-                  f"{_resolve_login_user(_stj)}), or pass --no-login to type it "
+            print(f"{args.device}: console is at a login prompt, use --login. Nothing "
+                  f"was sent. To log in yourself: serial-agent login {args.device} "
+                  f"--user {_resolve_login_user(_stj)}. --no-login types the command "
                   f"anyway.", file=sys.stderr)
             return {'output': '', 'state': _cst, 'elapsed_ms': 0,
                     'exit_code': None, 'timed_out': True, 'refused': True}
