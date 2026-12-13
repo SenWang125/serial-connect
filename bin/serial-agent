@@ -4530,12 +4530,11 @@ def _do_send(device, command, wait=r'[\$#>]\s*$', timeout=10, no_wrap=False):
 
     Calls sys.exit(1) if the daemon is not running — callers that need to
     handle daemon death gracefully should check _daemon_running() first.
-    Returns None only if the daemon check passes but the send is no-wait
-    (which never happens here since wait is always set).
+    wait=None sends without waiting and returns None.
     """
     return _send_impl(argparse.Namespace(
         device=device, command=command, wait=wait, timeout=timeout,
-        json=True, capture=False, exit_code=False, all=False, no_wrap=no_wrap))
+        json=wait is not None, capture=False, exit_code=False, all=False, no_wrap=no_wrap))
 
 
 def cmd_reboot(args):
@@ -4822,9 +4821,11 @@ def cmd_login(args):
     _budget = getattr(args, 'timeout', 90.0) or 90.0
     _step = max(5.0, min(10.0, _budget / 3))
 
-    # Skip username if already at PASSWORD prompt
+    # Skip username if already at PASSWORD prompt. The password prompt has no
+    # newline and moves no prompt counter, so wait on the state instead.
     if state != 'PASSWORD':
-        _do_send(device, user, wait=r'Password|[\$#>]\s*$', timeout=_step)
+        _do_send(device, user, wait=None, timeout=_step)
+        _wait_state(device, 'PASSWORD,SHELL', _step, print_output=False)
 
     # Check if password was requested
     _s2 = _read_status(device)
