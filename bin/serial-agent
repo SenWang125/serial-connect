@@ -503,7 +503,9 @@ def _clean_output(raw_lines: list, sent_cmd: str = '') -> tuple:
                         _n = _echo_span(raw_lines[_kpre + _j:], cmd_stripped,
                                         need_prompt=True)
                         if _n:
-                            lines = lines[:_j] + lines[_j + _n:]
+                            # A prompt ahead of the echo is not output of the command.
+                            pre = [l for l in lines[:_j] if not RE_SHELL2.search(l.strip())]
+                            lines = pre + lines[_j + _n:]
                             break
             lines = lines[skip:]
     lines = lines_pre + lines
@@ -2031,6 +2033,18 @@ def _echo_span(lines: list, cmd: str, need_prompt: bool = False) -> int:
     return 0
 
 
+# Lines after the send searched for the echo before a prompt may complete it.
+ECHO_SEEN_LINES = 200
+
+
+def _echo_seen(text: str, cmd: str) -> bool:
+    """True if the complete echo of `cmd` appears in `text`, the stream since the send."""
+    lines = text.split('\n')[:ECHO_SEEN_LINES]
+    if _echo_free_ex('\n'.join(lines), cmd)[1]:
+        return True
+    return any(_echo_span(lines[j:], cmd, need_prompt=True) for j in range(1, len(lines)))
+
+
 def _echo_free(text: str, cmd: str) -> str:
     return _echo_free_ex(text, cmd)[0]
 
@@ -2087,7 +2101,7 @@ def _echo_free_ex(text: str, cmd: str) -> tuple:
 
 
 def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
-                  echo_of=None):
+                  echo_of=None, need_echo=False, prompt_seq0=None):
     """Poll buf.log until `pattern` appears or timeout expires.
 
     Args:
@@ -2100,6 +2114,11 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
                          this to the file size snapped BEFORE the command was
                          written to the FIFO so pre-command output is excluded.
                          None = snap to current end at call time.
+        need_echo:       A prompt completes the wait only once the whole echo
+                         of `echo_of` is in the stream and the prompt follows it.
+        prompt_seq0:     prompt_seq read before the command was written. Used
+                         with need_echo, so a reply that lands before this call
+                         still counts.
 
     Returns True if pattern matched, False on timeout or daemon death.
 
@@ -2119,12 +2138,17 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
         _seq0 = json.loads((devdir(device) / 'status.json').read_text()).get('prompt_seq')
     except (OSError, ValueError):
         _seq0 = None
+    if need_echo and prompt_seq0 is not None:
+        _seq0 = prompt_seq0
     deadline = time.time() + timeout
     t_start = time.time()
     baseline = baseline_offset if baseline_offset is not None else (
         bf.stat().st_size if bf.exists() else 0)
     # Text since the send, kept while the echo may still straddle two polls.
     head = '' if echo_of else None
+    need_echo = bool(need_echo and echo_of and _prompt_wait)
+    echo_ok = not need_echo
+    since = ''
 
     while time.time() < deadline:
         if not _daemon_running(device):
@@ -2132,6 +2156,13 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
 
         interval = 0.05 if (time.time() - t_start) < 1.0 else 0.2
         time.sleep(interval)
+
+        baseline, new = _show_new(bf, baseline, show)
+        if not echo_ok and new:
+            since += new
+            echo_ok = _echo_seen(since, echo_of)
+            if echo_ok:
+                new = since
 
         # ── Fast path: check status.json for a fresh SHELL state ───────────
         # Shell prompts don't end with \n so _append holds them in _partial
@@ -2152,6 +2183,11 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
                         lpa = s.get('last_prompt_ago')   # daemon predates the counter
                         elapsed = time.time() - t_start
                         prompt_seen = lpa is not None and lpa < elapsed
+                    if need_echo:
+                        # The tail is the text after the echo's newline, so a
+                        # prompt there is not one that came before the echo.
+                        prompt_seen = prompt_seen and echo_ok and (
+                            'tail' not in s or bool(pat.search(s['tail'])))
             except (OSError, ValueError, KeyError):
                 pass
 
@@ -2163,10 +2199,20 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
                 baseline = _show_new(bf, baseline, show)[0]
                 time.sleep(0.02)
                 if time.time() > _settle or not bf.exists() or bf.stat().st_size <= baseline:
+                    break
+            if not need_echo:
+                return True
+            # Status read just before the daemon published the echo's chunk
+            # still shows the old prompt as the tail. Confirm on a fresh read.
+            try:
+                _t = json.loads(sf.read_text()).get('tail')
+                if _t is None or pat.search(_t):
                     return True
+            except (OSError, ValueError):
+                pass
+            continue
 
-        baseline, new = _show_new(bf, baseline, show)
-        if new:
+        if new and echo_ok:
             if head is not None:
                 head += new
                 _ef, _whole = _echo_free_ex(head, echo_of)
@@ -3620,9 +3666,17 @@ def _send_impl(args):
     # password prompt is typed into getty as a username — it never executes and
     # the operator only sees a mysterious timeout (three times in one night).
     # Warn loudly; still send (a bare word like 'root' IS the login flow).
+    # Only a shell or U-Boot prompt precedes an echo the matcher knows. A
+    # password prompt and input with nothing printable do not echo at all.
+    need_echo = bool(re.sub(r'[\x00-\x20\x7f]', '', cmd))
+    seq_pre = None
     try:
         _stj = json.loads((devdir(args.device) / 'status.json').read_text())
         _cst = _stj.get('state', '')
+        seq_pre = _stj.get('prompt_seq')
+        if _cst in ('LOGIN', 'PASSWORD') or (
+                _cst == 'QUIET' and _stj.get('quiet_from') in ('LOGIN', 'PASSWORD')):
+            need_echo = False
         if _cst == 'UBOOT' or (_cst == 'QUIET' and _stj.get('quiet_from') == 'UBOOT'):
             # ANY input during the autoboot countdown stops autoboot; at the
             # U-Boot prompt shell commands are misparsed as U-Boot commands.
@@ -3686,8 +3740,21 @@ def _send_impl(args):
     wait_pat = args.wait if args.wait is not None else r'[\$#>]\s*$'
     show = not (args.json or args.capture)
     ok = _wait_pattern(args.device, wait_pat, args.timeout, echo_of=cmd,
-                       show=show, baseline_offset=baseline_offset)
+                       show=show, baseline_offset=baseline_offset, need_echo=need_echo,
+                       prompt_seq0=seq_pre)
     elapsed_ms = int((time.time() - t0) * 1000)
+
+    if not ok and need_echo and _seeks_prompt(re.compile(wait_pat), wait_pat):
+        try:
+            with open(bf, 'rb') as _f:
+                _f.seek(baseline_offset if bf.stat().st_size >= baseline_offset else 0)
+                _since = _f.read().decode('utf-8', errors='replace')
+        except OSError:
+            _since = ''
+        if not _echo_seen(_since, cmd):
+            print(f'{args.device}: the console did not echo the command within '
+                  f'{args.timeout:g}s, so no prompt counts as its completion and '
+                  f'send cannot tell whether it ran.', file=sys.stderr)
 
     if not ok:
         # An on-demand daemon parks with no fd between relay clients and
