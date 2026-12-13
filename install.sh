@@ -7,6 +7,7 @@
 #   sudo ./install.sh --global      # all users (/usr/local/bin)
 #   ./install.sh --term tio         # set default terminal non-interactively
 #   ./install.sh --upgrade          # re-install without prompts (keeps existing choices)
+#   ./install.sh --no-restart       # leave running serial-agent daemons on their current code
 
 set -euo pipefail
 
@@ -15,6 +16,7 @@ TERM_CHOICE=""
 GLOBAL=0
 SCOPE_SET=0
 UPGRADE=0
+RESTART=1
 
 # ── Parse args ─────────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -22,10 +24,11 @@ while [[ $# -gt 0 ]]; do
         --global)  GLOBAL=1; SCOPE_SET=1; shift ;;
         --local)   GLOBAL=0; SCOPE_SET=1; shift ;;
         --upgrade) UPGRADE=1; SCOPE_SET=1; shift ;;
+        --no-restart) RESTART=0; shift ;;
         --term)    TERM_CHOICE="$2"; shift 2 ;;
         --term=*)  TERM_CHOICE="${1#--term=}"; shift ;;
         --help|-h)
-            echo "Usage: ./install.sh [--local|--global|--upgrade] [--term tio]"
+            echo "Usage: ./install.sh [--local|--global|--upgrade] [--no-restart] [--term tio]"
             exit 0 ;;
         *)         INSTALL_DIR="$1"; shift ;;
     esac
@@ -262,8 +265,10 @@ TOOLS=(serial-common.sh serial-discover serial-connect serial-agent)
 for tool in "${TOOLS[@]}"; do
     src="$SCRIPT_DIR/bin/$tool"
     [[ ! -f "$src" ]] && { red "  Missing source: $src"; exit 1; }
-    cp "$src" "$INSTALL_DIR/$tool"
-    chmod +x "$INSTALL_DIR/$tool"
+    # Replace by rename: a client starting mid-copy reads the old file or the new one.
+    cp "$src" "$INSTALL_DIR/.$tool.new.$$"
+    chmod +x "$INSTALL_DIR/.$tool.new.$$"
+    mv -f "$INSTALL_DIR/.$tool.new.$$" "$INSTALL_DIR/$tool"
     green "  ✓ $tool"
 done
 
@@ -331,7 +336,7 @@ fi
 
 # ── Restart running serial-agent daemons ──────────────────────────────────────
 _agent_bin="$INSTALL_DIR/serial-agent"
-if [[ -x "$_agent_bin" ]]; then
+if (( RESTART )) && [[ -x "$_agent_bin" ]]; then
     # Emit the daemon's real device path, taken from status.json.  The state
     # directory is named after the basename only, so rebuilding the path as
     # /dev/<dirname> was wrong for any device not directly under /dev — a
@@ -384,6 +389,10 @@ if base.exists():
             fi
         done <<< "$_running"
     fi
+fi
+
+if (( ! RESTART )); then
+    dim "  · --no-restart: running daemons keep their code until restarted (serial-agent stop/start DEV)"
 fi
 
 # ── Done ───────────────────────────────────────────────────────────────────────
