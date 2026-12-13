@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Red/green selftest: login and send --login wake a console that went QUIET
+without a prompt state.
+
+A getty prompt followed by a kernel line leaves the daemon in BOOTING, and after
+the silence timeout in QUIET with quiet_from BOOTING. login refused it ("need
+LOGIN or PASSWORD") and send --login typed the command in as the user name.
+Runs the real daemon on a socat pty pair, with a short silence timeout, against
+a fake getty and shell. Exits 0 on GREEN, 1 on RED.
+"""
+import json, os, select, shutil, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+AGENT = next(p for p in (os.path.join(HERE, 'serial-agent'),
+                         os.path.join(HERE, os.pardir, 'bin', 'serial-agent'))
+             if os.path.exists(p))
+
+TD = Path(tempfile.mkdtemp(prefix='sa-loginquiet-'))
+BASE = TD / 'state'
+env = dict(os.environ, SERIAL_AGENT_BASE=str(BASE), SERIAL_DEAD_AFTER='0.5')
+env.pop('SERIAL_NO_LOGIN', None)
+LOGIN = b'\r\nam62dxx-evm login: '
+PRINTK = b'\r\n[   12.345678] remoteproc remoteproc0: powering up 7e000000.c7x\r\n'
+PROMPT = b'root@am62dxx-evm:~# '
+results, procs = [], []
+
+
+def check(cond, msg, detail=''):
+    results.append(bool(cond))
+    print(f"  {'PASS' if cond else 'FAIL'}  {msg}"
+          f"{'  (' + detail + ')' if detail and not cond else ''}")
+
+
+def wait_for(pred, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+class Board(threading.Thread):
+    """A getty that echoes the user name, hides the password, then a shell."""
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+        self.mode = 'login'
+        self.lines = []                 # (mode, line) as received
+        self.stop = threading.Event()
+
+    def at_login(self):
+        self.mode = 'login'
+        os.write(self.fd, LOGIN)
+        time.sleep(0.1)
+        os.write(self.fd, PRINTK)
+
+    def run(self):
+        line = bytearray()
+        while not self.stop.is_set():
+            if not select.select([self.fd], [], [], 0.1)[0]:
+                continue
+            try:
+                data = os.read(self.fd, 4096)
+            except OSError:
+                continue
+            out = bytearray()
+            for b in data:
+                if b not in (0x0d, 0x0a):
+                    line.append(b)
+                    if self.mode != 'password':
+                        out.append(b)
+                    continue
+                text = line.decode(errors='replace')
+                line.clear()
+                self.lines.append((self.mode, text))
+                if self.mode == 'login':
+                    out += LOGIN if not text.strip() else b'\r\nPassword: '
+                    if text.strip():
+                        self.mode = 'password'
+                elif self.mode == 'password':
+                    out += b'\r\nLast login: Sat Dec 13 10:00:00 UTC 2026\r\n' + PROMPT
+                    self.mode = 'shell'
+                else:
+                    out += b'\r\n'
+                    if text.startswith('echo '):
+                        out += text[5:].encode() + b'\r\n'
+                    out += PROMPT
+            if out:
+                os.write(self.fd, bytes(out))
+
+
+def agent(*argv, timeout=40):
+    return subprocess.run([AGENT, *argv], env=env, capture_output=True, text=True,
+                          timeout=timeout)
+
+
+try:
+    dev, bpath = TD / 'lq_dev', TD / 'lq_board'
+    sp = subprocess.Popen(['socat', f'pty,raw,echo=0,link={dev}', f'pty,raw,echo=0,link={bpath}'],
+                          stderr=subprocess.DEVNULL)
+    procs.append(sp)
+    wait_for(lambda: dev.exists() and bpath.exists(), 3)
+    board = Board(os.path.realpath(bpath))
+    board.start()
+    agent('start', str(dev), '--idle-timeout', '0', timeout=20)
+    sf = BASE / dev.name / 'status.json'
+    status = lambda: json.loads(sf.read_text()) if sf.exists() else {}
+
+    def quiet_without_prompt():
+        s = status()
+        return s.get('state') == 'QUIET' and s.get('quiet_from') not in ('LOGIN', 'PASSWORD', 'SHELL')
+
+    def login_case(what):
+        n0 = len(board.lines)
+        r = agent('login', str(dev), '--user', 'root')
+        got = board.lines[n0:]
+        check(r.returncode == 0 and status().get('state') == 'SHELL',
+              f'login from {what} reaches a shell',
+              f'rc={r.returncode} err={r.stderr.strip()[-160:]!r} board={got}')
+        check(got[:2] == [('login', ''), ('login', 'root')],
+              f'login from {what} presses Enter before the user name', f'board={got}')
+
+    # A daemon that has never seen a prompt calls this silence FROZEN.
+    board.at_login()
+    check(wait_for(lambda: status().get('state') == 'FROZEN', 8),
+          'fresh daemon at login: then a kernel line reads FROZEN',
+          f'status={ {k: status().get(k) for k in ("state", "quiet_from")} }')
+    login_case('FROZEN')
+
+    # Once a prompt has been seen, the same silence is QUIET.
+    board.at_login()
+    check(wait_for(quiet_without_prompt, 8), 'console at login: reads QUIET from a non-prompt state',
+          f'status={ {k: status().get(k) for k in ("state", "quiet_from")} }')
+    login_case('QUIET')
+
+    board.at_login()
+    check(wait_for(quiet_without_prompt, 8), 'console back at login reads QUIET again',
+          f'status={ {k: status().get(k) for k in ("state", "quiet_from")} }')
+    n0 = len(board.lines)
+    r = agent('send', str(dev), 'echo hi', '--login', '--json', '--timeout', '10')
+    got = board.lines[n0:]
+    out = json.loads(r.stdout).get('output', '') if r.stdout.strip().startswith('{') else ''
+    check(('login', 'echo hi') not in got, 'send --login never types the command as a user name',
+          f'board={got}')
+    check(r.returncode == 0 and out.strip() == 'hi' and ('shell', 'echo hi') in got,
+          'send --login from QUIET logs in and runs the command',
+          f'rc={r.returncode} output={out!r} err={r.stderr.strip()[-160:]!r} board={got}')
+
+    # A plain login prompt: the user name's echo follows "login: ", not a shell
+    # prompt, so send must not wait for a shell-style echo there.
+    board.mode = 'login'
+    os.write(board.fd, LOGIN)
+    check(wait_for(lambda: 'LOGIN' in (status().get('state'), status().get('quiet_from')), 5),
+          'console reads LOGIN', f'status={status()}')
+    r = agent('login', str(dev), '--user', 'root')
+    check(r.returncode == 0 and 'did not echo' not in r.stderr,
+          'login at a plain login prompt sends the user name without an echo failure',
+          f'rc={r.returncode} err={r.stderr.strip()[-200:]!r}')
+
+    agent('stop', str(dev), timeout=20)
+    board.stop.set()
+finally:
+    for pf in BASE.glob('*/daemon.pid'):
+        try:
+            pid = int(pf.read_text())
+            if b'serial-agent start' in Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' '):
+                os.kill(pid, 9)
+        except (OSError, ValueError):
+            pass
+    for p in procs:
+        p.kill(); p.wait()
+    shutil.rmtree(TD, ignore_errors=True)
+
+n_fail = results.count(False)
+print(f'  {len(results) - n_fail}/{len(results)} passed')
+sys.exit(1 if n_fail else 0)
