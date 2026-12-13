@@ -99,11 +99,12 @@ class Fake:
         self.event('LOGIN', 'BOOTING')
         self.status('BOOTING')
         self.lines('Arago 2026.04 am62dxx-evm ttyS2')
+        # A real daemon publishes the state and the unterminated prompt together.
         if prompt_by == 'event':
             self.event('BOOTING', 'LOGIN')
-            self.status('LOGIN')
+            self.status('LOGIN', tail='am62dxx-evm login: ')
         elif prompt_by == 'tail':
-            self.status('BOOTING', tail='am62dxx-evm login: ')
+            self.status('LOGIN', tail='am62dxx-evm login: ')
 
 
 def run(*argv):
@@ -209,6 +210,7 @@ try:
     f.rotate()
     f.lines('ROT-PART-2', '[    0.000000] Linux version 6.18.63-NEW')
     f.event('LOGIN', 'BOOTING'); f.event('BOOTING', 'LOGIN')
+    f.status('LOGIN', tail='am62dxx-evm login: ')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--timeout', '3',
                        '--capture-file', capfile('rot1'))
     cap = captured('rot1')
@@ -223,6 +225,7 @@ try:
     f.rotate(); f.lines('ROT-B'); f.rotate()
     f.lines('[    0.000000] Linux version 6.18.63-NEW', 'ROT-C')
     f.event('LOGIN', 'BOOTING'); f.event('BOOTING', 'LOGIN')
+    f.status('LOGIN', tail='am62dxx-evm login: ')
     rc, out, err = run('boot', f.dev, '--since', tok.strip(), '--timeout', '3',
                        '--capture-file', capfile('rot2'))
     cap = captured('rot2')

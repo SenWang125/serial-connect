@@ -2936,13 +2936,17 @@ def _boot_wait(device, mark: tuple, timeout: float, until=None, banner=RE_BOOT_B
 
     The boot starts at the first line after the mark that matches `banner`. It is
     up when a later line, or the prompt the daemon holds unterminated, matches
-    `until`. With no `until`, it is up when the daemon records a prompt state after the
-    banner or holds a prompt as its last line. Returns (outcome, lines, info),
-    outcome one of up, frozen, timeout, nothing (no banner), lost.
+    `until`. With no `until`, it is up when a login, shell or U-Boot prompt shows
+    after the last banner, as a line or as the daemon's unterminated tail, and the
+    daemon no longer reads BOOTING. A login prompt followed only by kernel lines
+    also counts while the daemon reads BOOTING. Each new banner discards the
+    prompts before it. Returns (outcome, lines, info), outcome one of up, frozen,
+    timeout, nothing (no banner), lost.
     """
     deadline = time.monotonic() + timeout
     lines, pos, info = [], mark, {}
-    bidx = t_banner = None
+    bidx = t_last = None
+    prompt_at = None                # (index, kind, text) of the last prompt line
     scanned = 0
     prev_tail = None
     while True:
@@ -2952,28 +2956,49 @@ def _boot_wait(device, mark: tuple, timeout: float, until=None, banner=RE_BOOT_B
             return 'lost', lines, {**info, 'reason': str(e)}
         if data:
             lines += _stream_lines(data)
-        tail = _read_status(device).get('tail')
+        st = _read_status(device)
+        tail = st.get('tail')
         stable_tail = tail if (tail and not data and tail == prev_tail) else None
         prev_tail = None if data else tail
         for i in range(scanned, len(lines)):
             body = _strip_ansi(RE_TIMESTAMP.sub('', lines[i]))
-            if bidx is None and banner.search(body):
-                bidx = i
+            if banner.search(body):
+                if bidx is None:
+                    bidx = i
+                    info['banner'] = body.strip()
                 m = RE_LINE_CLOCK.match(lines[i])
-                t_banner = _clock_secs(*m.groups()) if m else None
-                info['banner'] = body.strip()
-            if bidx is not None and until is not None and until.search(body):
+                t_last = _clock_secs(*m.groups()) if m else None
+                prompt_at = None
+                continue
+            if bidx is None:
+                continue
+            if until is not None and until.search(body):
                 return 'up', lines, {**info, 'prompt': body.strip()}
+            if RE_KERNEL_TS.match(body.strip()):
+                continue
+            kind = 'LOGIN' if RE_LOGIN_BEHIND.search(body) else _tail_prompt(body)
+            if kind:
+                prompt_at = (i, kind, body.strip())
         scanned = len(lines)
         if bidx is not None:
-            for s in (_states_since(device, t_banner) if t_banner is not None else []):
+            for s in (_states_since(device, t_last) if t_last is not None else []):
                 if s in ('FROZEN', 'PANIC'):
                     return 'frozen', lines, {**info, 'reason': f'the daemon recorded {s} after the banner'}
-                if s in PROMPT_STATES and until is None:
-                    return 'up', lines, {**info, 'prompt': s}
-            if stable_tail and (until.search(_strip_ansi(stable_tail)) if until is not None
-                                else _tail_prompt(stable_tail)):
-                return 'up', lines, {**info, 'prompt': _strip_ansi(stable_tail).strip()}
+            if until is not None:
+                if stable_tail and until.search(_strip_ansi(stable_tail)):
+                    return 'up', lines, {**info, 'prompt': _strip_ansi(stable_tail).strip()}
+            else:
+                cst = st.get('state', '')
+                if cst == 'QUIET':
+                    cst = st.get('quiet_from') or ''
+                if cst != 'BOOTING' and stable_tail and _tail_prompt(stable_tail):
+                    return 'up', lines, {**info, 'prompt': _strip_ansi(stable_tail).strip()}
+                if prompt_at and cst != 'BOOTING':
+                    return 'up', lines, {**info, 'prompt': prompt_at[2]}
+                if prompt_at and prompt_at[1] == 'LOGIN' and cst == 'BOOTING' and all(
+                        RE_KERNEL_TS.match(_strip_ansi(RE_TIMESTAMP.sub('', l)).strip())
+                        for l in lines[prompt_at[0] + 1:]):
+                    return 'up', lines, {**info, 'prompt': prompt_at[2]}
         if not _daemon_running(device):
             return 'lost', lines, {**info, 'reason': 'the daemon stopped during the capture'}
         if time.monotonic() >= deadline:
@@ -2981,7 +3006,7 @@ def _boot_wait(device, mark: tuple, timeout: float, until=None, banner=RE_BOOT_B
                 return 'nothing', lines, {**info, 'reason': f'no boot banner in {timeout:g}s '
                                           f'({len(lines)} lines after the mark)'}
             return 'timeout', lines, {**info, 'reason': f'no prompt{" matching --until" if until else ""} '
-                                      f'within {timeout:g}s of the mark'}
+                                      f'after the last banner within {timeout:g}s of the mark'}
         time.sleep(BOOT_POLL)
 
 
