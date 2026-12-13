@@ -308,7 +308,9 @@ echo ""
 bold "Linking into: $LINK_DIR"
 echo ""
 for tool in serial-discover serial-connect serial-agent; do
-    ln -sf "$INSTALL_DIR/$tool" "$LINK_DIR/$tool"
+    # ln -sf unlinks first, so a correct link is left alone rather than briefly missing.
+    [[ "$(readlink "$LINK_DIR/$tool" 2>/dev/null)" == "$INSTALL_DIR/$tool" ]] \
+        || ln -sf "$INSTALL_DIR/$tool" "$LINK_DIR/$tool"
     green "  ✓ $tool → $LINK_DIR/$tool"
 done
 

@@ -29,6 +29,10 @@ for d in (home, inst, fbin):
 (fbin / 'sudo').chmod(0o755)
 (inst / 'serial-agent').write_text('#!/bin/sh\necho old\n')
 old_ino = (inst / 'serial-agent').stat().st_ino
+lbin = home / '.local' / 'bin'
+lbin.mkdir(parents=True)
+(lbin / 'serial-agent').symlink_to(inst / 'serial-agent')
+link_ino = (lbin / 'serial-agent').lstat().st_ino
 
 fake = subprocess.Popen(['bash', '-c', 'exec -a serial-agent-fake sleep 600'])
 dev = TD / 'ttyFAKE'
@@ -38,7 +42,7 @@ sd.mkdir(parents=True)
 (sd / 'daemon.pid').write_text(f'{fake.pid}\n')
 (sd / 'status.json').write_text(json.dumps({'device': str(dev), 'state': 'SHELL', 'pid': fake.pid}))
 
-env = dict(os.environ, HOME=str(home), PATH=f'{fbin}:/usr/bin:/bin')
+env = dict(os.environ, HOME=str(home), PATH=f'{fbin}:{lbin}:/usr/bin:/bin')
 env.pop('SERIAL_AGENT_BASE', None)
 env.pop('SERIAL_AGENT_DIR', None)
 try:
@@ -53,6 +57,8 @@ try:
     check(new.stat().st_ino != old_ino, 'replaced by rename (new inode), not rewritten in place')
     check(not list(inst.glob('.*.new*')) and not list(inst.glob('*.new*')),
           'no temporary file left behind', str(list(inst.iterdir())))
+    check((lbin / 'serial-agent').lstat().st_ino == link_ino,
+          'a link that already points at the install is left in place, never missing')
     check(fake.poll() is None, 'the running daemon was not stopped')
     check('Restarting running daemons' not in r.stdout, 'no daemon restart attempted',
           r.stdout[-200:])
