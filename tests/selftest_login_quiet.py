@@ -110,6 +110,9 @@ try:
     agent('start', str(dev), '--idle-timeout', '0', timeout=20)
     sf = BASE / dev.name / 'status.json'
     status = lambda: json.loads(sf.read_text()) if sf.exists() else {}
+    # The console a QUIET state went silent at.
+    live = lambda: (status().get('quiet_from') if status().get('state') == 'QUIET'
+                    else status().get('state'))
 
     def quiet_without_prompt():
         s = status()
@@ -134,7 +137,7 @@ try:
         check(took < LOGIN_MAX_S, f'login from {what} returns within {LOGIN_MAX_S}s',
               f'took {took:.1f}s')
         got = board.lines[n0:]
-        check(r.returncode == 0 and status().get('state') == 'SHELL',
+        check(r.returncode == 0 and live() == 'SHELL',
               f'login from {what} reaches a shell',
               f'rc={r.returncode} err={r.stderr.strip()[-160:]!r} board={got}')
         check(got[:2] == [('login', ''), ('login', 'root')],

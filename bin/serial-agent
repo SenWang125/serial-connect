@@ -2119,9 +2119,10 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
                          None = snap to current end at call time.
         need_echo:       A prompt completes the wait only once the whole echo
                          of `echo_of` is in the stream and the prompt follows it.
-        prompt_seq0:     prompt_seq read before the command was written. Used
-                         with need_echo, so a reply that lands before this call
-                         still counts.
+        prompt_seq0:     prompt_seq read before the command was written, so a
+                         reply that lands before this call still counts. Pass it
+                         only when no earlier prompt can be pending: with
+                         need_echo, or at a password prompt.
 
     Returns True if pattern matched, False on timeout or daemon death.
 
@@ -2141,7 +2142,7 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
         _seq0 = json.loads((devdir(device) / 'status.json').read_text()).get('prompt_seq')
     except (OSError, ValueError):
         _seq0 = None
-    if need_echo and prompt_seq0 is not None:
+    if prompt_seq0 is not None:
         _seq0 = prompt_seq0
     deadline = time.time() + timeout
     t_start = time.time()
@@ -2177,7 +2178,8 @@ def _wait_pattern(device, pattern, timeout, show=False, baseline_offset=None,
         if _prompt_wait:
             try:
                 s = json.loads(sf.read_text())
-                if s.get('state') == 'SHELL' or _is_uboot(s):
+                _live = s.get('quiet_from') if s.get('state') == 'QUIET' else s.get('state')
+                if _live == 'SHELL' or _is_uboot(s):
                     seq = s.get('prompt_seq')
                     if seq is not None:
                         # Only a prompt that arrived AFTER we started counts.
@@ -3743,6 +3745,7 @@ def _send_impl(args):
     # password prompt and input with nothing printable do not echo at all.
     need_echo = bool(re.sub(r'[\x00-\x20\x7f]', '', cmd))
     seq_pre = None
+    at_password = False
     try:
         _stj = json.loads((devdir(args.device) / 'status.json').read_text())
         _cst = _stj.get('state', '')
@@ -3750,6 +3753,8 @@ def _send_impl(args):
         if _cst in ('LOGIN', 'PASSWORD') or (
                 _cst == 'QUIET' and _stj.get('quiet_from') in ('LOGIN', 'PASSWORD')):
             need_echo = False
+        at_password = _cst == 'PASSWORD' or (
+            _cst == 'QUIET' and _stj.get('quiet_from') == 'PASSWORD')
         if _cst == 'UBOOT' or (_cst == 'QUIET' and _stj.get('quiet_from') == 'UBOOT'):
             # ANY input during the autoboot countdown stops autoboot; at the
             # U-Boot prompt shell commands are misparsed as U-Boot commands.
@@ -3812,7 +3817,7 @@ def _send_impl(args):
     show = not (args.json or args.capture)
     ok = _wait_pattern(args.device, wait_pat, args.timeout, echo_of=cmd,
                        show=show, baseline_offset=baseline_offset, need_echo=need_echo,
-                       prompt_seq0=seq_pre)
+                       prompt_seq0=seq_pre if (need_echo or at_password) else None)
     elapsed_ms = int((time.time() - t0) * 1000)
 
     if not ok and need_echo and _seeks_prompt(re.compile(wait_pat), wait_pat):
@@ -4188,7 +4193,7 @@ def cmd_wait(args):
     sys.exit(0 if _wait_pattern(args.device, args.pattern, args.timeout) else 1)
 
 
-def _wait_state(device, state_csv, timeout, print_output=True):
+def _wait_state(device, state_csv, timeout, print_output=True, quiet_ok=False):
     """Block until the board reaches one of the target states.
 
     Args:
@@ -4197,6 +4202,8 @@ def _wait_state(device, state_csv, timeout, print_output=True):
         timeout:      Seconds before giving up.
         print_output: If True, print ALREADY/REACHED/TIMEOUT/DAEMON_DIED
                       to stdout for the user to see.
+        quiet_ok:     Also accept QUIET reached from a target state, a console
+                      that went silent at that prompt.
 
     Returns True if a target state was reached, False on failure.
     Does NOT call sys.exit — callers decide what to do on False.
@@ -4221,9 +4228,13 @@ def _wait_state(device, state_csv, timeout, print_output=True):
     sf = devdir(device) / 'status.json'
     targets = {s.strip().upper() for s in state_csv.split(',')}
 
+    def _at_target(st):
+        cst = st.get('state', '')
+        return cst in targets or (quiet_ok and cst == 'QUIET' and st.get('quiet_from') in targets)
+
     if sf.exists():
         s = json.loads(sf.read_text())
-        if s.get('state', '') in targets:
+        if _at_target(s):
             if print_output: print(f'ALREADY  state={s["state"]}', flush=True)
             return True
 
@@ -4255,8 +4266,9 @@ def _wait_state(device, state_csv, timeout, print_output=True):
         # in run() (e.g. DEAD from silence timeout) that don't produce an
         # events.log line before Fix 1 was applied, and as a safety net after.
         if sf.exists():
-            cur = json.loads(sf.read_text()).get('state', '')
-            if cur in targets:
+            _cs = json.loads(sf.read_text())
+            cur = _cs.get('state', '')
+            if _at_target(_cs):
                 if print_output: print(f'REACHED  state={cur}  (via status.json)', flush=True)
                 return True
 
@@ -4863,7 +4875,7 @@ def cmd_login(args):
     # newline and moves no prompt counter, so wait on the state instead.
     if state != 'PASSWORD':
         _do_send(device, user, wait=None, timeout=_step)
-        _wait_state(device, 'PASSWORD,SHELL', _step, print_output=False)
+        _wait_state(device, 'PASSWORD,SHELL', _step, print_output=False, quiet_ok=True)
 
     # Check if password was requested
     _s2 = _read_status(device)
@@ -4876,8 +4888,11 @@ def cmd_login(args):
     # Verify shell.  Bounded by the caller's timeout: an auto-login inside a
     # `send --timeout 10` must not add 15 s of its own on a board that is never
     # going to reach a shell.
-    _wait_state(device, 'SHELL', min(15.0, _budget))
-    state = json.loads(sf.read_text()).get('state', '?') if sf.exists() else '?'
+    _wait_state(device, 'SHELL', min(15.0, _budget), quiet_ok=True)
+    _s3 = _read_status(device)
+    state = _s3.get('state', '?')
+    if state == 'QUIET' and _s3.get('quiet_from') == 'SHELL':
+        state = 'SHELL'
     _record_login_attempt(device, user, state == 'SHELL')
     if state == 'SHELL':
         print(f'Logged in as {user}: state={state}')

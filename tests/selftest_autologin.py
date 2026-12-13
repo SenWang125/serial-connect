@@ -171,7 +171,7 @@ if True:
         sf.write_text(json.dumps(status))
         typed, waits = [], []
 
-        def _fake_wait(device, state_csv, timeout, print_output=True):
+        def _fake_wait(device, state_csv, timeout, print_output=True, quiet_ok=False):
             waits.append((state_csv, timeout))
             if wait_result == 'shell':
                 sf.write_text(json.dumps({'state': 'SHELL',
