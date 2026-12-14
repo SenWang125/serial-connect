@@ -4854,9 +4854,15 @@ def cmd_login(args):
         if state == 'SHELL' or (state == 'QUIET' and _st.get('quiet_from') == 'SHELL'):
             print(f'Logged in: state=SHELL (autologin)'); return
     if state == 'BOOTING' and not _login_behind_printk(device):
-        _wait_state(device, 'LOGIN', getattr(args, 'timeout', 90) or 90)
-        _st = json.loads(sf.read_text())
-        state = _st.get('state', 'UNKNOWN')
+        # Output after a getty prompt can fall silent with no prompt state: press Enter each time it does.
+        _end = time.time() + (getattr(args, 'timeout', 90) or 90)
+        while True:
+            _wait_state(device, 'LOGIN,QUIET,FROZEN', max(0.1, _end - time.time()), print_output=False)
+            _st = _wake_console(device)
+            state = _st.get('state', 'UNKNOWN')
+            _silent = state == 'FROZEN' or (state == 'QUIET' and _st.get('quiet_from') not in LIVE_CONSOLE_STATES)
+            if (state != 'BOOTING' and not _silent) or time.time() >= _end:
+                break
     if state == 'BOOTING' and _login_behind_printk(device):
         state = 'LOGIN'
     # A console that went quiet AT a login prompt is still at it — treat the

@@ -82,6 +82,8 @@ class Board(threading.Thread):
                     out += LOGIN if not text.strip() else b'\r\nPassword: '
                     if text.strip():
                         self.mode = 'password'
+                elif self.mode == 'boot':
+                    continue
                 elif self.mode == 'password':
                     out += b'\r\nLast login: Sat Dec 13 10:00:00 UTC 2026\r\n' + PROMPT
                     self.mode = 'shell'
@@ -170,6 +172,56 @@ try:
     check(r.returncode == 0 and out.strip() == 'hi' and ('shell', 'echo hi') in got,
           'send --login from QUIET logs in and runs the command',
           f'rc={r.returncode} output={out!r} err={r.stderr.strip()[-160:]!r} board={got}')
+
+    # A getty prompt, a kernel line, then a non-kernel banner still printing when
+    # login starts: BOOTING, then QUIET from BOOTING once it stops. login waited
+    # for LOGIN until its timeout and gave up ("need LOGIN or PASSWORD").
+    BANNER_S = 1.6
+    def banner():
+        board.mode = 'login'
+        os.write(board.fd, LOGIN); time.sleep(0.05); os.write(board.fd, PRINTK)
+        for i in range(8):
+            time.sleep(BANNER_S / 8)
+            os.write(board.fd, b'NOTICE: banner line %d\r\n' % i)
+    bt = threading.Thread(target=banner, daemon=True)
+    bt.start()
+    check(wait_for(lambda: status().get('state') == 'BOOTING', 3),
+          'a banner after the login prompt reads BOOTING', f'status={status()}')
+    s0 = status().get('state')
+    n0 = len(board.lines)
+    t0 = time.time()
+    r = agent('login', str(dev), '--user', 'root', '--timeout', '8')
+    took = time.time() - t0
+    bt.join()
+    got = board.lines[n0:]
+    print(f'  login started at {s0} during a banner took {took:.1f}s')
+    check(s0 == 'BOOTING', 'login starts while the banner still prints (BOOTING)', f'state={s0}')
+    check(r.returncode == 0 and live() == 'SHELL',
+          'login started during a banner after the login prompt reaches a shell',
+          f'rc={r.returncode} err={r.stderr.strip()[-200:]!r} board={got}')
+    check(took < BANNER_S + LOGIN_MAX_S, f'it returns within {BANNER_S + LOGIN_MAX_S:.1f}s',
+          f'took {took:.1f}s')
+
+    # A boot that goes silent before getty starts: Enter is ignored, login keeps
+    # waiting and logs in when the prompt comes.
+    board.mode = 'boot'
+    os.write(board.fd, PRINTK)
+    check(wait_for(lambda: status().get('state') == 'BOOTING', 3), 'kernel lines read BOOTING', f'status={status()}')
+    GETTY_S = 2.0
+    def getty_late():
+        time.sleep(GETTY_S)
+        board.mode = 'login'
+        os.write(board.fd, LOGIN)
+    gt = threading.Thread(target=getty_late, daemon=True)
+    gt.start()
+    t0 = time.time()
+    r = agent('login', str(dev), '--user', 'root', '--timeout', '10')
+    took = time.time() - t0
+    gt.join()
+    print(f'  login through a silent boot took {took:.1f}s')
+    check(r.returncode == 0 and live() == 'SHELL', 'login through a silent pause before getty reaches a shell',
+          f'rc={r.returncode} err={r.stderr.strip()[-200:]!r}')
+    check(took < GETTY_S + LOGIN_MAX_S, f'it returns within {GETTY_S + LOGIN_MAX_S:.1f}s', f'took {took:.1f}s')
 
     # A plain login prompt: the user name's echo follows "login: ", not a shell
     # prompt, so send must not wait for a shell-style echo there.
