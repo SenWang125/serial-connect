@@ -273,6 +273,13 @@ from threading import Thread, Event, Lock, get_ident
 
 # ── Storage ────────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _sibling_tool(name: str):
+    """Path of a serial-connect tool: on PATH, else installed beside serial-agent."""
+    import shutil
+    p = _SCRIPT_DIR / name
+    return shutil.which(name) or (str(p) if os.access(p, os.X_OK) else None)
 _REAL_BASE = Path.home() / 'var' / 'serial-agent'
 _TMP_LINK  = Path('/tmp/serial-agent')
 # SERIAL_AGENT_DIR overrides the state directory (used by 'serial-agent test'
@@ -4363,7 +4370,7 @@ def cmd_connect(args):
             sys.exit(1)
         print(json.dumps({'device': _d}) if args.json else f'connected {_d}')
         sys.exit(0)
-    sd = shutil.which('serial-discover')
+    sd = _sibling_tool('serial-discover')
     if not sd:
         print('serial-discover not found', file=sys.stderr); sys.exit(1)
 
@@ -4475,7 +4482,7 @@ def cmd_auto_label(args):
     """Generate unique labels for unlabeled boards and update serial-boards.conf.
     Format: hostname-last6serial — unique even for two identical board types."""
     import subprocess, shutil
-    sd = shutil.which('serial-discover')
+    sd = _sibling_tool('serial-discover')
     if not sd:
         print('serial-discover not found', file=sys.stderr); sys.exit(1)
 
@@ -4534,7 +4541,7 @@ def cmd_auto_label(args):
 def cmd_discover(args):
     """Discover ports, augment with ser2net + daemon info. No hardcoding needed."""
     import subprocess, shutil
-    sd = shutil.which('serial-discover')
+    sd = _sibling_tool('serial-discover')
     if not sd:
         print('serial-discover not found', file=sys.stderr); sys.exit(1)
     try:
@@ -5270,7 +5277,7 @@ def cmd_ser2net_gen(args):
     """Generate /etc/ser2net.yaml from serial-boards.conf + current device state.
     Assigns TCP ports starting from --start-port. Run after plugging boards in."""
     import subprocess, shutil
-    sd = shutil.which('serial-discover')
+    sd = _sibling_tool('serial-discover')
     if not sd:
         print('serial-discover not found', file=sys.stderr); sys.exit(1)
 
@@ -5362,12 +5369,12 @@ def cmd_list(args):
             os.kill(int(pf.read_text().strip()), 0)
         except (OSError, ValueError):
             continue
-        state = via = '?'; buf_lines = 0; prompt = ''; dev_path = f'/dev/{ddir.name}'
+        state = via = '?'; buf_lines = 0; prompt = ''; dev_path = f'/dev/{ddir.name}'; node = ''
         if sf.exists():
             try:
                 s = json.loads(sf.read_text())
                 state = s.get('state','?'); via = s.get('via','?')
-                dev_path = s.get('device', dev_path)
+                dev_path = s.get('device', dev_path); node = s.get('node') or ''
                 if state == 'QUIET' and s.get('quiet_from'):
                     state = f"QUIET\u2190{s['quiet_from']}"
                 buf_lines = s.get('buf_lines', 0); prompt = s.get('prompt_text','')
@@ -5375,12 +5382,13 @@ def cmd_list(args):
         if via == 'direct' and len(_device_holders(dev_path)) > 1:
             state = 'SPLIT!'
         adapter = _sysfs_adapter(os.path.basename(os.path.realpath(dev_path)))
-        rows.append((ddir.name, state, via, buf_lines, prompt, adapter))
+        rows.append((ddir.name, state, via, buf_lines, prompt, adapter, dev_path,
+                     node or os.path.realpath(dev_path)))
     if not rows:
         print('No daemons running'); return
     if args.json:
-        print(json.dumps([{'device': f'/dev/{r[0]}', 'state': r[1], 'via': r[2],
-                           'buf_lines': r[3], 'prompt': r[4], 'adapter': r[5]}
+        print(json.dumps([{'device': r[6], 'name': r[0], 'node': r[7], 'state': r[1],
+                           'via': r[2], 'buf_lines': r[3], 'prompt': r[4], 'adapter': r[5]}
                           for r in rows], indent=2))
         return
     G='\033[32m'; C='\033[36m'; Y='\033[33m'; D='\033[2m'; R='\033[31m'; B='\033[1m'; N='\033[0m'
@@ -5396,7 +5404,7 @@ def cmd_list(args):
     aw = max([len('Adapter')] + [len(r[5]) for r in rows])
     print(f'{B}{"Device":<14} {"State":<9} {"Adapter":<{aw}} {"Via":<28} {"Buf":>5}  Prompt{N}')
     print('─' * (75 + aw))
-    for name, state, via, buf_lines, prompt, adapter in rows:
+    for name, state, via, buf_lines, prompt, adapter, _dev, _node in rows:
         print(f'{name:<14} {_state_fmt(state)} {adapter:<{aw}} {via:<28} {buf_lines:>5}  {D}{prompt}{N}')
 
 
