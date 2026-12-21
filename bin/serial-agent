@@ -2630,6 +2630,23 @@ def cmd_status(args):
     print(sf.read_text())
 
 
+def cmd_wake(args):
+    """Press Enter on a console that went quiet with no live prompt state, print the
+    status read afterwards, exit 0 only when it is a live console state."""
+    st = _read_status(args.device)
+    if not st:
+        print(json.dumps({'state': 'NO_DAEMON', 'device': args.device}))
+        sys.exit(1)
+    if _human_session_active(args.device):
+        print(f'[serial-agent] {args.device}: human session active, not pressing Enter', file=sys.stderr)
+    else:
+        st = _wake_console(args.device) or st
+    print(json.dumps(st))
+    cst = st.get('state', '')
+    sys.exit(0 if cst in LIVE_CONSOLE_STATES or
+             (cst == 'QUIET' and st.get('quiet_from') in LIVE_CONSOLE_STATES) else 1)
+
+
 def cmd_alive(args):
     """Check whether the board is alive. Exits 0 if alive, 1 if not.
 
@@ -6438,6 +6455,8 @@ def main():
     # ── Liveness ───────────────────────────────────────────────────────────────
     sp = sub.add_parser('alive'); dev(sp); sp.set_defaults(func=cmd_alive)
     sp.add_argument('--timeout', type=float, default=5.0)
+    sp = sub.add_parser('wake', help='press Enter on a console quiet with no live prompt state, print its state, exit 0 if live')
+    dev(sp); sp.set_defaults(func=cmd_wake)
 
     sp = sub.add_parser('wait-alive'); dev(sp)
     sp.add_argument('--timeout', type=float, default=120.0)
