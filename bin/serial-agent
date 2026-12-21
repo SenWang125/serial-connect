@@ -399,7 +399,7 @@ RE_DIG_ERR  = re.compile(
     re.I)
 RE_DIG_WARN = re.compile(r'\bwarn(ing)?\b|deprecated|not found|no such|missing|invalid',
                          re.I)
-RE_ANSI     = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+RE_ANSI     = re.compile(r'\x1b(?:[0-?@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 RE_TIMESTAMP= re.compile(r'^\[\d{2}:\d{2}:\d{2}\.\d+\] ')
 RE_EXITCODE = re.compile(rf'^{EXITCODE_TAG}:(\d+)\s*$')
 
