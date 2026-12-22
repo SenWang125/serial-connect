@@ -473,7 +473,7 @@ cleanup_stale_daemon_dirs() {
         fi
         rm -rf "$_dir" 2>/dev/null && (( _cleaned++ )) || true
     done
-    (( _cleaned > 0 )) && echo "Cleaned up $_cleaned stale daemon dir(s)"
+    (( _cleaned > 0 )) && echo "Cleaned up $_cleaned stale daemon dir(s)" >&2
 }
 
 # ── cache helpers ─────────────────────────────────────────────────────────────
