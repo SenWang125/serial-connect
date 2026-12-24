@@ -5,7 +5,7 @@
 line, before the board had answered, so the reply was empty or truncated. Cost
 two round trips during hardware testing. No hardware required. Exit 0 = GREEN.
 """
-import os, sys
+import re, os, sys
 from importlib.machinery import SourceFileLoader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -152,11 +152,30 @@ if callable(ef):
     check('a later line with a sigil near its start is not taken for the echo',
           ef('hdr\na#cat f\nx\n', 'cat f') == 'hdr\na#cat f\nx\n')
 
+# a command that prints nothing leaves the prompt first; `\n` still has to see its line start (2026-12-23, BeagleY U-Boot)
+es = getattr(sa, '_echo_search', None)
+check('_echo_search exists', callable(es))
+if callable(es):
+    def hit(pat, text, cmd):
+        return bool(es(re.compile(pat), text, cmd)[1])
+    check('\\n-anchored prompt matches after a silent command',
+          hit(r'\n=> ', 'env import -t ${loadaddr}\r\n=> ', 'env import -t ${loadaddr}'))
+    check('^-anchored prompt still matches after a silent command',
+          hit(r'^=> ', 'env import\r\n=> ', 'env import'))
+    check('an incomplete echo gives no line start',
+          not hit(r'\n=> ', '=> env imp', 'env import'))
+    check('the echoed command itself is still not matched',
+          not hit(r'\n.*DONE', 'root@x:~# echo DONE\r\n', 'echo DONE'))
+    check('the added line start alone is not a match', not hit(r'\n', 'env import\r\n', 'env import'))
+    check('no command, no added line start', not hit(r'\n=> ', '=> ', ''))
+check('send --wait: \\n-anchored prompt matches after a silent command',
+      _straddle([(0.0, 'root@x:~# echo MARKER_END\n'), (0.2, '=> \n')], r'\n=> ', 1.5) is True)
+
 src = open(AGENT).read()
 b = src[src.index('def _wait_pattern('):]
 b = b[:b.index('\ndef ', 1)]
 check('_wait_pattern accepts the command it is waiting on', 'echo_of' in b)
-check('_wait_pattern strips the echo before matching', '_echo_free(' in b)
+check('_wait_pattern strips the echo before matching', '_echo_search(' in b)
 # the call site lives in the send implementation, wherever that is
 check('the send path passes the command through',
       src.count('echo_of=cmd') >= 1)

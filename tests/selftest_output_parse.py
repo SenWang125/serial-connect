@@ -55,6 +55,6 @@ check('a bare trailing prompt is still removed', o5.strip() == 'hello')
 print()
 print('3. watch --send must not match its own echo')
 wb = body('cmd_watch')
-check('cmd_watch strips the echo before matching', '_echo_free(' in wb)
+check('cmd_watch strips the echo before matching', '_echo_search(' in wb)
 
 sys.exit(1 if fails else 0)
