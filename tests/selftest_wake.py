@@ -6,7 +6,7 @@ and exits 0 only when that state is live.
 Fixture: the agent module with its status read, input write and state wait
 replaced, so no daemon or port is used. Exits 0 on GREEN, 1 on RED.
 """
-import contextlib, io, json, os, sys, tempfile, types
+import contextlib, io, json, os, sys, tempfile, threading, time, types
 from importlib.machinery import SourceFileLoader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +16,7 @@ AGENT = next(p for p in (os.path.join(HERE, 'serial-agent'),
 os.environ['SERIAL_AGENT_BASE'] = tempfile.mkdtemp(prefix='sa-wake-')
 sa = SourceFileLoader('sa', AGENT).load_module()
 sa._human_session_active = lambda dev: False
+REAL = {n: getattr(sa, n) for n in ('_read_status', '_wait_state')}
 results = []
 
 
@@ -61,6 +62,32 @@ else:
     sa._human_session_active = lambda dev: False
     w, st, rc = run({}, {})
     check(rc == 1 and st.get('state') == 'NO_DAEMON', f'no daemon exits 1 with NO_DAEMON (st={st} rc={rc})')
+
+    # the daemon logs a state change before it writes status.json, seen 2026-12-25 on a loaded host
+    for name, f in REAL.items():
+        setattr(sa, name, f)
+    sa._daemon_running = lambda dev: True
+    d = sa.devdir('ttyT2'); d.mkdir(parents=True, exist_ok=True)
+    def put(st):
+        (d / 'status.tmp').write_text(json.dumps(st)); os.replace(d / 'status.tmp', d / 'status.json')
+    put({'state': 'FROZEN', 'quiet_from': 'BOOTING'}); (d / 'events.log').write_text('')
+    def answer():
+        time.sleep(0.5)
+        with open(d / 'events.log', 'a') as f:
+            f.write('[13:15:59.846] FROZEN \u2192 LOGIN\n')
+        time.sleep(0.4); put({'state': 'LOGIN', 'quiet_from': 'BOOTING'})
+    def press(dev, data):
+        threading.Thread(target=answer).start(); return True
+    sa._write_input = press
+    rc, out = 0, io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            sa.cmd_wake(types.SimpleNamespace(device='ttyT2'))
+        except SystemExit as e:
+            rc = e.code or 0
+    st = json.loads(out.getvalue())
+    check(rc == 0 and st['state'] == 'LOGIN',
+          f'a status written after the logged change is waited for (rc={rc} state={st["state"]})')
 
 print('GREEN' if all(results) else 'RED')
 sys.exit(0 if all(results) else 1)

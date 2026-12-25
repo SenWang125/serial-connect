@@ -4328,6 +4328,10 @@ def _wait_state(device, state_csv, timeout, print_output=True, quiet_ok=False):
             for line in new_lines.splitlines():
                 m = re.search(r'→\s+(\w+)', line)
                 if m and m.group(1) in targets:
+                    # The change is logged before status.json is written, which callers read next
+                    settle = time.time() + 1.0
+                    while time.time() < settle and _read_status(device).get('state') == cur:
+                        time.sleep(0.02)
                     if print_output: print(f'REACHED  {line.strip()}', flush=True)
                     return True
 
