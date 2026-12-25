@@ -221,6 +221,23 @@ try:
           'refused, naming both daemons', f'rc={rc} err={err.strip()[:200]!r}')
     reset()
 
+    print('  the by-id name that list prints')
+    plug('ttyUSB9', '1.1')
+    link = next(iter(BYID.iterdir()))
+    ns = sa._resolve_device(link.name, 'start')
+    check(ns == str(link), 'a by-id name without a daemon is that link', f'got {ns!r}')
+    daemon_dir(link.name, ident('1.1'), link)
+    for cmd in ('wake', 'alive', 'path'):
+        try:
+            ns = sa._resolve_device(link.name, cmd)
+        except sa.DeviceError as e:
+            ns = f'DeviceError: {e}'
+        check(os.path.basename(ns) == link.name, f'{cmd} takes the by-id name of its daemon', f'got {ns[:160]!r}')
+    link.unlink()
+    ns = sa._resolve_device(link.name, 'wake')
+    check(os.path.basename(ns) == link.name, 'also while the adapter is unplugged', f'got {ns!r}')
+    reset()
+
     print('  start by stable name')
     plug('ttyUSB9', '1.1')
     ns = sa._resolve_device(f'{SER}:if01', 'start')

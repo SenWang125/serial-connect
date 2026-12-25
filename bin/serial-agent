@@ -835,7 +835,8 @@ def _resolve_device(arg: str, cmd: str) -> str:
     """Device path (the daemon's key) for a device argument.
 
     Accepts SERIAL:ifNN, a serial-boards.conf LABEL:ifNN, a bare SERIAL or LABEL
-    when one interface has a daemon, any path such as /dev/serial/by-id/..., and,
+    when one interface has a daemon, any path such as /dev/serial/by-id/... or
+    that link's name alone, and,
     for compatibility, ttyUSBn names and bare numbers, which print a warning
     naming the stable form. Raises DeviceError when nothing matches, and, for
     the DAEMON_CMDS, when no daemon serves the console.
@@ -853,6 +854,10 @@ def _resolve_device(arg: str, cmd: str) -> str:
         kernel_path = os.path.join(DEV_ROOT, arg)
     elif re.fullmatch(r'(USB|ACM|S|AMA|GS)\d+', arg):
         kernel_path = os.path.join(DEV_ROOT, f'tty{arg}')
+    elif '/' not in arg:                             # the by-id name that list prints
+        link = os.path.join(DEV_ROOT, 'serial', 'by-id', arg)
+        if os.path.exists(link) or any(os.path.basename(d) == arg for d, _, _ in daemons):
+            kernel_path = link
 
     if kernel_path or '/' in arg:
         path = kernel_path or arg
